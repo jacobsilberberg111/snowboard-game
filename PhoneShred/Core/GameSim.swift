@@ -90,7 +90,7 @@ final class GameSim {
     var timeScale: Double {
         guard state == .air, airKind == .kicker else { return 1 }
         switch trickPhase {
-        case .window: return 0.07
+        case .window: return 0.12
         case .tossing: return 0
         case .playing: return 0.55
         default: return 1
@@ -222,7 +222,7 @@ final class GameSim {
         } else {
             steerFrame = TiltFrame(gravity: input.gravity)
             state = .riding
-            speed = 5
+            speed = 10
             hint = nil
             addPopup("SEND IT", "", .info)
             haptics.append(.medium)
@@ -237,7 +237,8 @@ final class GameSim {
             lean = 0
             return
         }
-        var roll = steerFrame.roll(input.gravity)
+        // Tested on device: positive roll needs to steer left.
+        var roll = -steerFrame.roll(input.gravity)
         if settings.invertSteer { roll = -roll }
         let deadzone = 2.5
         let rollLive = abs(roll) < deadzone ? 0 : roll - deadzone * (roll > 0 ? 1 : -1)
@@ -279,14 +280,14 @@ final class GameSim {
 
         // Ground physics.
         let gs = Self.gravityAccel * sin(course.slopeAngle)
-        heading += steer * 1.7 * dt * (0.35 + 0.65 * min(speed / 8, 1))
+        heading += steer * 2.0 * dt * (0.35 + 0.65 * min(speed / 8, 1))
         heading = clamp(heading, -1.25, 1.25)
         let downhill = cos(heading)
-        let friction = 0.35 + abs(steer) * 0.9 + max(0, -lean) * 4.5
-        let drag = lean > 0 ? lerp(0.009, 0.0045, lean) : 0.009
+        let friction = 0.2 + abs(steer) * 0.7 + max(0, -lean) * 5
+        let drag = lean > 0 ? lerp(0.0055, 0.0032, lean) : 0.0055
         speed += (gs * downhill - friction - drag * speed * speed) * dt
-        speed = clamp(speed, 0, 24)
-        if downhill > 0.5 && speed < 2 { speed = min(2, speed + 2 * dt) }
+        speed = clamp(speed, 0, 28)
+        if downhill > 0.5 && speed < 6 { speed = min(6, speed + 4 * dt) }
 
         position.x += sin(heading) * speed * dt
         position.z -= cos(heading) * speed * dt
@@ -366,7 +367,7 @@ final class GameSim {
     }
 
     private func launch(from k: Kicker, input: SimInput) {
-        let vy = speed * k.rampSlope * 1.25
+        let vy = speed * k.rampSlope * 1.05
         velocity = Vec3(sin(heading) * speed, vy, -cos(heading) * speed)
         position.y = k.height
         state = .air
@@ -375,7 +376,7 @@ final class GameSim {
         if earlyToss && input.inFreefall {
             trickPhase = .tossing
         } else {
-            trickPhase = .window(remaining: 1.5)
+            trickPhase = .window(remaining: 1.0)
         }
         earlyToss = false
         haptics.append(.medium)
@@ -570,7 +571,7 @@ final class GameSim {
         position.x = approach(position.x, r.x, rate: 18, dt: dt)
         heading = approach(heading, 0, rate: 12, dt: dt)
         let gs = Self.gravityAccel * sin(course.slopeAngle)
-        speed = clamp(speed + (gs - (r.isBox ? 0.6 : 0.4)) * dt, 3, 20)
+        speed = clamp(speed + (gs - (r.isBox ? 0.6 : 0.4)) * dt, 5, 24)
         position.z -= speed * dt
         position.y = r.height
         grind.time += dt
@@ -666,7 +667,7 @@ final class GameSim {
         if bailTimer <= 0 {
             position = Vec3(0, 0, respawnZ)
             heading = 0
-            speed = 7
+            speed = 10
             velocity = .zero
             ridingSwitch = false
             pose = RiderPose()

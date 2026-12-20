@@ -70,7 +70,7 @@ final class MotionInput {
     func debugSetTilt(roll degrees: Double) {
         let r = rad(degrees)
         lock.lock()
-        detector.setDebugGravity(Vec3(sin(r), -cos(r) * 0.7071, -cos(r) * 0.7071))
+        detector.setDebugGravity(Vec3(-sin(r), -cos(r) * 0.7071, -cos(r) * 0.7071))
         lock.unlock()
     }
 

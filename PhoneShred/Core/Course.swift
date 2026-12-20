@@ -30,22 +30,22 @@ struct Rail {
 }
 
 struct Course {
-    var slopeAngle: Double = rad(13)
+    var slopeAngle: Double = rad(15)
     var halfWidth: Double = 16
     var startZ: Double = 0
-    var finishZ: Double = -260
+    var finishZ: Double = -380
     var kickers: [Kicker]
     var rails: [Rail]
 
     /// v1 park: one kicker, one rail, one box.
     static let standard = Course(
-        finishZ: -260,
+        finishZ: -380,
         kickers: [
-            Kicker(x: 0, zStart: -70, length: 6, width: 7, height: 1.9),
+            Kicker(x: 0, zStart: -90, length: 7, width: 7, height: 2.0),
         ],
         rails: [
-            Rail(x: -5, zStart: -135, zEnd: -153, height: 0.6, width: 0.08, isBox: false),
-            Rail(x: 5, zStart: -195, zEnd: -211, height: 0.45, width: 0.7, isBox: true),
+            Rail(x: -5, zStart: -185, zEnd: -207, height: 0.6, width: 0.08, isBox: false),
+            Rail(x: 5, zStart: -275, zEnd: -295, height: 0.45, width: 0.7, isBox: true),
         ]
     )
 
