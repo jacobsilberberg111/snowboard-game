@@ -32,6 +32,14 @@ enum FeelEvent: Equatable {
     case comboUp(Int)
     case comboLost
     case bail(severity: Double)              // 0...1
+
+    // Added in the feel pass (consumers: use `default:`)
+    case perfectPop                          // popped inside the perfect window at a kicker lip (follows .ollie)
+    case apex(height: Double)                // top of an air, metres above the ground below
+    case slowMoEnd                           // slow-mo has blended back out
+    case edgeChange(intensity: Double)       // 0...1, snappy edge-to-edge carve transition
+    case namedCombo(name: String, bonus: Int)
+    case speedBoost(amount: Double)          // m/s added (clean/perfect landing, clean rail exit)
 }
 
 /// Continuous state that feedback systems sample every frame (rumble, wind,
@@ -47,4 +55,22 @@ struct FeelState: Equatable {
     var slowMo = false
     var tossing = false
     var timeScale = 1.0
+
+    // Added in the feel pass
+    var edgeChatter = 0.0        // 0...1, high-speed edge vibration / skid buzz
+    var skid = 0.0               // 0...1, braking (tilt back) scrub
+    var tuck = 0.0               // 0...1, tilted nose down for speed
+    var carveLean = 0.0          // degrees, signed lean into the turn (+ = leaning right)
+    var airborneTime = 0.0       // s (sim time) since takeoff, 0 on the ground
+    var heightAboveGround = 0.0  // m
+    var verticalSpeed = 0.0      // m/s, + = rising
+    var slowMoBlend = 0.0        // 0...1 (0 = real time, 1 = deepest slow-mo)
+    var landingCompression = 0.0 // 0...1, spikes on touchdown and springs back
+    var popAnticipation = 0.0    // 0...1, rises in the last ~0.5 s before a kicker lip
+    var speedBoost = 0.0         // 0...1, decaying kick after a boost
+    var trickProgress = 0.0      // 0...1 of the trick rotation playback
+    var spinRate = 0.0           // deg/s of the rider's trick rotation (whoosh audio)
+    var grabbing = false
+    var railDanger = 0.0         // 0...1, |balance| / stack limit while grinding
+    var comboHeat = 0.0          // 0...1, comboTimer / window while combo > 1
 }

@@ -55,7 +55,7 @@ enum AirKind: Equatable { case ollie, kicker }
 enum TrickPhase: Equatable {
     case none
     case window(remaining: Double)          // slow-mo, waiting for the toss
-    case tossing                            // phone in the air, world frozen
+    case tossing                            // phone in the air, world (nearly) frozen
     case playing(TossTrick, rawSpin: Double, rawFlip: Double, rawRoll: Double)
     case straight                           // no toss, grabs allowed
 }
@@ -66,6 +66,78 @@ final class GameSim {
     static let gravityAccel = 9.81
     /// Games feel floaty with real gravity in the air; this makes airs snappier.
     static let airGravityScale = 1.4
+
+    // MARK: Tuning — steering
+    /// Degrees of side tilt ignored around level (sensor noise, hand tremor).
+    static let steerDeadzone = 1.8
+    /// Degrees of side tilt (after the deadzone) for full lock.
+    static let steerFullTilt = 20.0
+    /// 0 = linear, 1 = pure cubic. Small tilts give small corrections.
+    static let steerExpo = 0.3
+    /// Low-pass on the steering input (1/s). High = responsive, still kills jitter.
+    static let steerFilterRate = 28.0
+    /// Heading (radians) at full tilt. Tilt picks the direction, not a turn rate.
+    static let maxCarve = 1.1
+    static let headingLimit = 1.3
+    /// Cap on how fast the board can swing (rad/s), so big inputs read as carves.
+    static let maxTurnSpeed = 5.5
+    /// Extra swing speed when going edge to edge (snappy transitions).
+    static let edgeSwitchBoost = 1.35
+    /// Steering assist: input above this (0...1) turns the assist fully off.
+    static let assistReleaseSteer = 0.45
+    static let assistStrength = 0.6
+
+    // MARK: Tuning — speed
+    static let startSpeed = 13.0
+    static let maxSpeed = 30.0
+    /// Arcade boost on the slope's pull so speed builds quickly and holds.
+    static let groundGravityScale = 1.3
+    static let rollingFriction = 0.12
+    static let dragCoefficient = 0.0042      // terminal ~27.5 m/s
+    static let tuckDragCoefficient = 0.0029  // tucked: reaches the 30 cap
+    static let tuckPush = 0.6
+    static let brakeDecel = 7.5
+    static let turnScrub = 0.02
+    static let lowSpeedPush = 1.2
+    static let cleanLandBoost = 1.5
+    static let perfectLandBoost = 3.0
+    static let sketchyLandLoss = 2.0
+    static let railExitBoost = 1.0
+
+    // MARK: Tuning — pops
+    static let ollieMinVy = 3.4
+    static let ollieMaxVy = 6.3
+    static let lipPopMinVy = 0.8
+    static let lipPopMaxVy = 2.0
+    static let perfectPopMultiplier = 1.35
+    /// A lift this long (real s) before the lip still pops off it.
+    static let lipPopEarly = 0.3
+    /// Within this of the lip (either side) = perfect pop.
+    static let perfectPopWindow = 0.12
+    /// Coyote time after leaving a kicker lip / rail end where a pop still counts.
+    static let lipCoyote = 0.15
+    static let railCoyote = 0.18
+    static let railPopMinVy = 3.2
+    static let railPopMaxVy = 5.6
+    /// Riding into a rail: this long (real s) to still pop onto it.
+    static let railLatePopGrace = 0.12
+
+    // MARK: Tuning — air
+    static let hangBand = 2.0          // |vy| (m/s) where gravity eases off near the apex
+    static let hangGravity = 0.6       // gravity multiplier right at the apex
+    static let fallGravity = 1.12      // multiplier once falling fast
+    static let kickerWindow = 1.2      // real seconds of slow-mo to start the toss
+    static let windowTimeScale = 0.12
+    static let tossTimeScale = 0.05
+    static let playTimeScale = 0.45
+    static let ollieSpinTimeScale = 0.8
+    static let regripKicker = 0.55
+    static let regripOllie = 0.35
+    static let regripRamp = 0.25
+
+    // MARK: Tuning — combos
+    static let comboWindow = 6.0
+    static let maxCombo = 6
 
     let course: Course
     var settings: SimSettings
@@ -81,7 +153,6 @@ final class GameSim {
     private(set) var score = 0
     private(set) var combo = 1
     private(set) var comboTimer = 0.0
-    static let comboWindow = 6.0
     private(set) var popups: [Popup] = []
     private(set) var countdown = 3.5
     private(set) var hint: String?
@@ -93,35 +164,62 @@ final class GameSim {
     private(set) var trickPhase: TrickPhase = .none
     private(set) var regripTimer = 0.0
 
-    var timeScale: Double {
-        guard state == .air, airKind == .kicker else { return 1 }
-        switch trickPhase {
-        case .window: return 0.12
-        case .tossing: return 0
-        case .playing: return 0.55
-        default: return 1
-        }
-    }
+    // MARK: Visual / feel outputs (read-only, for camera, rider animation, audio)
+    /// Current sim speed multiplier (eased, so slow-mo blends in and out).
+    private(set) var timeScale: Double = 1
+    /// 0...1, 0 = real time, 1 = deepest (kicker window) slow-mo.
+    var slowMoBlend: Double { clamp((1 - timeScale) / (1 - Self.windowTimeScale), 0, 1) }
+    /// 0...1, spikes on touchdown (scaled by impact) and springs back. Crouch/camera dip.
+    private(set) var landingCompression = 0.0
+    /// 0...1, rises in the last ~0.5 s before a kicker lip (crouch / camera push-in).
+    private(set) var popAnticipation = 0.0
+    /// Degrees, signed lean into the current carve (+ = leaning right), from lateral g.
+    private(set) var carveLean = 0.0
+    /// -1...1, how hard the board is on an edge right now (sign = turn direction).
+    private(set) var edge = 0.0
+    /// 0...1, decaying kick after a speed boost (FOV punch, wind gust).
+    private(set) var speedBoost = 0.0
+    /// 0...1 tuck (nose down) and skid/brake (tilt back) amounts.
+    private(set) var tuck = 0.0
+    private(set) var skid = 0.0
+    /// 0...1 high-speed edge chatter.
+    private(set) var edgeChatter = 0.0
+    /// Seconds (sim) since takeoff; 0 on the ground.
+    private(set) var airTime = 0.0
+    /// 0...1 progress of the trick rotation playback.
+    private(set) var trickProgress = 0.0
+    /// Rider trick rotation speed, deg/s.
+    private(set) var spinRate = 0.0
+    /// Filtered steering input -1...1 (after deadzone / expo).
+    private(set) var steerInput = 0.0
+    /// 0...1 how much the steering assist is currently pulling.
+    private(set) var assistAmount = 0.0
+    /// Decaying wobble after a sketchy landing (radians of phase amplitude, 0...1).
+    private(set) var sketchyWobble = 0.0
+    /// Name of the last named combo awarded (HUD flourish), nil if none this chain.
+    private(set) var lastNamedCombo: String?
 
     var grabsAllowed: Bool {
         guard state == .air else { return false }
-        if airKind == .ollie { return true }
-        return trickPhase == .straight
+        switch trickPhase {
+        case .none, .straight: return true
+        default: return false
+        }
     }
 
     var effectiveGoofy: Bool { settings.goofy != ridingSwitch }
     var speedKmh: Int { Int((speed * 3.6).rounded()) }
     var isGrinding: Bool { state == .grind }
+    var heightAboveGround: Double {
+        state == .air ? max(0, position.y - course.groundHeight(x: position.x, z: position.z)) : 0
+    }
 
     // Private
     private var steerFrame = TiltFrame(gravity: Vec3(0, -0.7, -0.7))
     private var clock = 0.0
-    private var lastLandClock = -100.0
     private var nextPopupID = 0
     private(set) var frameEvents: [FeelEvent] = []
     private var earlyToss = false
-    private var airTimeSinceCatch = 0.0
-    private var airRemainingAtCatch = 1.0
     private var grabHold = 0.0
     private var grabActive: GrabZone?
     private var grabTime = 0.0
@@ -132,12 +230,41 @@ final class GameSim {
     private var respawnZ = 0.0
     private var grind = GrindState()
     private var lastGravity = Vec3(0, -0.7, -0.7)
+    private var yawRate = 0.0               // rad/s of heading change (smoothed)
+    private var lastEdgeSign = 0.0
+    private var lastEdgeEventClock = -10.0
+    private var wallDepth = 0.0
+    private var lipPopBuffer: (time: Double, strength: Double)?
+    private var lipCoyoteUntil = -10.0
+    private var railCoyoteUntil = -10.0
+    private var launchClock = -10.0
+    private var lipPopped = false
+    private var railContact: (index: Int, time: Double)?
+    private var groundYawRef = 0.0
+    private var yawAtTakeoff = 0.0
+    private var takeoffByLift = false
+    private var apexEmitted = false
+    private var tossLiveLatest: TossRotation?
+    private var playFrom = (spin: 0.0, flip: 0.0, roll: 0.0)
+    private var playTo = (spin: 0.0, flip: 0.0, roll: 0.0)
+    private var playT = 0.0
+    private var playDuration = 1.0
+    private var slowMoActive = false
+    private var lastRotMag = 0.0
+    private var lastRailWarn = -10.0
+    private var lastRailWarnBucket = -1
+    private var comboChain: [TrickCategory] = []
+    private var comboNames: Set<String> = []
+    private var recentTricks: [String] = []
+    private var wobblePhase = 0.0
 
     private struct GrindState {
         var railIndex = 0
         var kind: SlideKind?
         var sketchy = false
         var yawAtSnap = 0.0
+        var yawRef = 0.0
+        var spinOn = 0
         var lockTimer = 0.0
         var frame: TiltFrame?
         var drift = 0.0
@@ -171,7 +298,88 @@ final class GameSim {
         ridingSwitch = false
         trickPhase = .none
         regripTimer = 0
-        lastLandClock = -100
+        timeScale = 1
+        resetFeel()
+        comboChain = []
+        comboNames = []
+        recentTricks = []
+        lastNamedCombo = nil
+    }
+
+    private func resetFeel() {
+        landingCompression = 0
+        popAnticipation = 0
+        carveLean = 0
+        edge = 0
+        speedBoost = 0
+        tuck = 0
+        skid = 0
+        edgeChatter = 0
+        airTime = 0
+        trickProgress = 0
+        spinRate = 0
+        steer = 0
+        steerInput = 0
+        lean = 0
+        yawRate = 0
+        assistAmount = 0
+        sketchyWobble = 0
+        wallDepth = 0
+        lipPopBuffer = nil
+        railContact = nil
+        earlyToss = false
+        slowMoActive = false
+        lastRotMag = 0
+    }
+
+    /// Test / debug hook: drop the rider onto the run already riding.
+    func debugPlace(x: Double = 0, z: Double, speed: Double, heading: Double = 0,
+                    calibrate gravity: Vec3 = Vec3(0, -0.7071, -0.7071)) {
+        restart()
+        countdown = 0
+        hint = nil
+        state = .riding
+        position = Vec3(x, course.groundHeight(x: x, z: z), z)
+        self.speed = speed
+        self.heading = heading
+        steerFrame = TiltFrame(gravity: gravity)
+    }
+
+    /// Steering response curve: side tilt (degrees, + = right) -> steer -1...1.
+    static func steerCurve(roll: Double, sensitivity: Double = 1) -> Double {
+        let a = abs(roll)
+        guard a > steerDeadzone else { return 0 }
+        let x = clamp((a - steerDeadzone) / (steerFullTilt - steerDeadzone) * sensitivity, 0, 1)
+        let y = x * (1 - steerExpo) + x * x * x * steerExpo
+        return roll < 0 ? -y : y
+    }
+
+    /// Inverse of `steerCurve` (for bots / debug tilt sliders): steer -> degrees of tilt.
+    static func tiltForSteer(_ s: Double, sensitivity: Double = 1) -> Double {
+        let target = min(abs(s), 1)
+        guard target > 0 else { return 0 }
+        var x = target
+        for _ in 0..<12 {
+            let f = x * (1 - steerExpo) + x * x * x * steerExpo - target
+            let d = (1 - steerExpo) + 3 * x * x * steerExpo
+            x = clamp(x - f / d, 0, 1)
+        }
+        let deg = steerDeadzone + x * (steerFullTilt - steerDeadzone) / sensitivity
+        return s < 0 ? -deg : deg
+    }
+
+    /// Heading swing response (1/s): quickest at mid speeds, a touch heavier at the top end.
+    static func turnResponse(speed: Double) -> Double {
+        let s = clamp(speed, 0, 30)
+        return s < 15 ? lerp(8, 12, s / 15) : lerp(12, 10, (s - 15) / 15)
+    }
+
+    /// Air gravity multiplier from vertical speed: hang near the apex, drop snappily.
+    static func airGravityProfile(_ vy: Double) -> Double {
+        let a = abs(vy)
+        if a < hangBand { return lerp(hangGravity, 1, a / hangBand) }
+        if vy < 0 { return lerp(1, fallGravity, clamp((a - hangBand) / 3, 0, 1)) }
+        return 1
     }
 
     /// Advances the game. `realDt` is wall-clock seconds since the last frame.
@@ -190,6 +398,7 @@ final class GameSim {
             addPopup("RECENTERED", "", .info)
         }
 
+        updateTimeScale(realDt)
         let dt = realDt * timeScale
 
         switch state {
@@ -201,26 +410,78 @@ final class GameSim {
         case .finished: updateFinished(dt)
         }
 
-        if state == .riding || state == .air || state == .grind {
-            if comboTimer > 0 {
-                comboTimer -= realDt
-                if comboTimer <= 0 { combo = 1 }
+        // Combo timer only runs while you're on the ground between features:
+        // airs and grinds are the combo, the snow in between is the grace window.
+        if state == .riding && comboTimer > 0 {
+            comboTimer -= realDt
+            if comboTimer <= 0 {
+                comboTimer = 0
+                dropCombo()
             }
         }
 
         // Camera counter-rotation: while sliding you're holding the phone turned
         // ~90°, so rotate the view back to keep the horizon level.
-        let rollTarget = state == .grind ? input.yawSinceLift : 0
+        let rollTarget = state == .grind ? remainder(input.yawSinceLift - grind.yawRef, 360) : 0
         cameraRoll = approach(cameraRoll, rollTarget, rate: 10, dt: realDt)
+
+        // Decaying feel values.
+        landingCompression = approach(landingCompression, 0, rate: 7, dt: realDt)
+        speedBoost = approach(speedBoost, 0, rate: 2.2, dt: realDt)
+        sketchyWobble = approach(sketchyWobble, 0, rate: 2.5, dt: realDt)
+        wobblePhase += realDt * 14
+        if state != .riding { popAnticipation = approach(popAnticipation, 0, rate: 10, dt: realDt) }
+        if state != .air { airTime = 0 }
+
+        let rotMag = abs(pose.spin) + abs(pose.flip) + abs(pose.roll)
+        if realDt > 0 {
+            let r = state == .air ? abs(rotMag - lastRotMag) / realDt : 0
+            spinRate = approach(spinRate, r, rate: 18, dt: realDt)
+        }
+        lastRotMag = rotMag
+
+        if slowMoBlend > 0.5 { slowMoActive = true }
+        if slowMoActive && slowMoBlend < 0.05 {
+            slowMoActive = false
+            emit(.slowMoEnd)
+        }
 
         pose.faceLeft = effectiveGoofy
         return frameEvents
     }
 
+    // MARK: Time scale
+
+    private func targetTimeScale() -> Double {
+        guard state == .air else { return 1 }
+        switch trickPhase {
+        case .window: return Self.windowTimeScale
+        case .tossing: return airKind == .kicker ? Self.tossTimeScale : Self.ollieSpinTimeScale
+        case .playing:
+            let low = airKind == .kicker ? Self.playTimeScale : Self.ollieSpinTimeScale
+            // Hold the slow-mo through the first part of the rotation, then ease out
+            // so you're back at full speed for the stomp.
+            let p = clamp((trickProgress - 0.3) / 0.7, 0, 1)
+            return lerp(low, 1, p * p * (3 - 2 * p))
+        default: return 1
+        }
+    }
+
+    private func updateTimeScale(_ realDt: Double) {
+        let target = targetTimeScale()
+        let rate = target < timeScale ? 22.0 : 9.0
+        timeScale = approach(timeScale, target, rate: rate, dt: realDt)
+        if abs(timeScale - target) < 0.002 { timeScale = target }
+    }
+
     // MARK: Countdown
 
     private func updateCountdown(_ realDt: Double, _ input: SimInput) {
+        let before = countdown
         countdown -= realDt
+        for n in [3, 2, 1] where before > Double(n) && countdown <= Double(n) {
+            emit(.countdownTick(n))
+        }
         if countdown > 3 {
             hint = "HOLD STILL"
         } else if countdown > 0 {
@@ -228,7 +489,7 @@ final class GameSim {
         } else {
             steerFrame = TiltFrame(gravity: input.gravity)
             state = .riding
-            speed = 13
+            speed = Self.startSpeed
             hint = nil
             addPopup("SEND IT", "", .info)
             emit(.go)
@@ -237,99 +498,174 @@ final class GameSim {
 
     // MARK: Riding
 
-    private func readSteering(_ input: SimInput) {
-        if regripTimer > 0 || input.inFreefall {
-            steer = 0
-            lean = 0
-            return
+    private func readSteering(_ input: SimInput, _ realDt: Double) {
+        var authority = 1.0
+        if regripTimer > 0 {
+            authority = regripTimer > Self.regripRamp ? 0 : 1 - regripTimer / Self.regripRamp
         }
+        if input.inFreefall { authority = 0 }
         // Tested on device: positive roll needs to steer left.
         var roll = -steerFrame.roll(input.gravity)
         if settings.invertSteer { roll = -roll }
-        let deadzone = 1.5
-        let rollLive = abs(roll) < deadzone ? 0 : roll - deadzone * (roll > 0 ? 1 : -1)
-        let raw = clamp(rollLive / 20 * settings.sensitivity, -1, 1)
-        // Gentle curve: fine control near centre, full carve at the edges.
-        steer = (raw < 0 ? -1 : 1) * pow(abs(raw), 1.3)
-        let pitch = steerFrame.pitch(input.gravity)
-        lean = clamp(-pitch / 18, -1, 1)
-        if abs(lean) < 0.12 { lean = 0 }
+        let target = Self.steerCurve(roll: roll, sensitivity: settings.sensitivity) * authority
+        steer = approach(steer, target, rate: Self.steerFilterRate, dt: realDt)
+        steerInput = steer
+
+        // Nose down (pitch negative) = tuck, nose up = brake.
+        let pitch = -steerFrame.pitch(input.gravity)
+        let p = abs(pitch) < 4 ? 0 : (pitch - 4 * (pitch > 0 ? 1 : -1))
+        let leanTarget = clamp(p / 16, -1, 1) * authority
+        lean = approach(lean, leanTarget, rate: 12, dt: realDt)
+    }
+
+    private func updateRegrip(_ realDt: Double, _ input: SimInput) {
+        guard regripTimer > 0 else { return }
+        let before = regripTimer
+        regripTimer = max(0, regripTimer - realDt)
+        hint = regripTimer > Self.regripRamp ? "REGRIP" : nil
+        if before > Self.regripRamp && regripTimer <= Self.regripRamp {
+            // Only recenter if the grip actually changed a lot (e.g. you caught
+            // it upside down). Otherwise we'd lock in whatever carve you're in.
+            if abs(steerFrame.roll(input.gravity)) > 35 || abs(steerFrame.pitch(input.gravity)) > 35 {
+                steerFrame = TiltFrame(gravity: input.gravity)
+            }
+        }
     }
 
     private func updateRiding(_ dt: Double, _ realDt: Double, _ input: SimInput) {
-        if regripTimer > 0 {
-            regripTimer -= realDt
-            hint = "REGRIP"
-            if regripTimer <= 0 {
-                // Only recenter if the grip actually changed a lot (e.g. you caught
-                // it upside down). Otherwise we'd lock in whatever carve you're in.
-                if abs(steerFrame.roll(input.gravity)) > 35 || abs(steerFrame.pitch(input.gravity)) > 35 {
-                    steerFrame = TiltFrame(gravity: input.gravity)
-                }
-                hint = nil
-            }
-        }
-        readSteering(input)
+        updateRegrip(realDt, input)
+        readSteering(input, realDt)
+        groundYawRef = input.yawSinceLift
 
-        let onKickerBefore = course.kicker(atX: position.x, z: position.z)
+        let onKicker = course.kicker(atX: position.x, z: position.z)
 
         for e in input.events {
             switch e {
             case .lift:
-                if onKickerBefore == nil {
-                    ollie(vy: 5.1)
+                if onKicker != nil {
+                    // Pop timing forgiveness: remember it, it fires at the lip.
+                    lipPopBuffer = (clock, input.liftStrength)
+                } else if let rc = railContact {
+                    railContact = nil
+                    yawAtTakeoff = input.yawSinceLift
+                    snapToRail(rc.index, yaw: 0, late: true)
+                    return
+                } else {
+                    ollie(strength: input.liftStrength, input: input)
                     return
                 }
             case .tossStart:
-                if onKickerBefore != nil { earlyToss = true }
+                if onKicker != nil { earlyToss = true }
             default: break
             }
         }
 
-        // Ground physics.
-        let gs = Self.gravityAccel * sin(course.slopeAngle)
-        // Direct steering: tilt picks which way the board points (level = straight
-        // downhill), instead of how fast it turns. Much easier to control.
-        let maxCarve = 1.05   // radians (~60°) at full tilt
-        let response = 6.0 * (0.5 + 0.5 * min(speed / 10, 1))
-        heading = approach(heading, steer * maxCarve, rate: response, dt: dt)
-        heading = clamp(heading, -1.25, 1.25)
+        // --- Steering: tilt picks which way the board points (level = straight
+        // downhill). Response curve -> soft walls -> feature assist -> eased swing.
+        var target = steer * Self.maxCarve
+        target = applySoftWalls(target)
+        target = applyAssist(target)
+        target = clamp(target, -Self.headingLimit, Self.headingLimit)
+
+        let rate = Self.turnResponse(speed: speed)
+        var delta = (target - heading) * (1 - exp(-rate * dt))
+        let switching = heading * target < 0 && abs(target - heading) > 0.5
+        let cap = Self.maxTurnSpeed * (switching ? Self.edgeSwitchBoost : 1) * dt
+        delta = clamp(delta, -cap, cap)
+        heading += delta
+        if dt > 0 {
+            yawRate = approach(yawRate, delta / dt, rate: 20, dt: realDt)
+        }
+
+        // Edge feel: lateral g gives lean + edge intensity; holding a traverse
+        // still has a little edge on.
+        let latAcc = speed * yawRate
+        let leanTarget = clamp(deg(atan(latAcc / Self.gravityAccel)), -50, 50)
+        carveLean = approach(carveLean, leanTarget, rate: 12, dt: realDt)
+        let edgeTarget = clamp(0.75 * latAcc / 16 + 0.25 * steer, -1, 1)
+        edge = approach(edge, edgeTarget, rate: 14, dt: realDt)
+        let sign: Double = yawRate > 0 ? 1 : -1
+        if abs(yawRate) > 1.2 {
+            if sign != lastEdgeSign && clock - lastEdgeEventClock > 0.25 {
+                emit(.edgeChange(intensity: clamp(abs(yawRate) / 4, 0.2, 1)))
+                lastEdgeEventClock = clock
+            }
+            lastEdgeSign = sign
+        } else if clock - lastEdgeEventClock > 0.8 {
+            lastEdgeSign = 0
+        }
+
+        // --- Speed
+        tuck = approach(tuck, max(0, lean), rate: 8, dt: realDt)
+        skid = approach(skid, max(0, -lean), rate: 10, dt: realDt)
+        let gs = Self.gravityAccel * sin(course.slopeAngle) * Self.groundGravityScale
         let downhill = cos(heading)
-        let friction = 0.15 + abs(steer) * 0.3 + max(0, -lean) * 5
-        let drag = lean > 0 ? lerp(0.0042, 0.0025, lean) : 0.0042
-        speed += (gs * downhill - friction - drag * speed * speed) * dt
-        speed = clamp(speed, 0, 30)
-        if downhill > 0.5 && speed < 9 { speed = min(9, speed + 6 * dt) }
+        let drag = lerp(Self.dragCoefficient, Self.tuckDragCoefficient, tuck)
+        var accel = gs * downhill - Self.rollingFriction - drag * speed * speed
+        accel += tuck * Self.tuckPush
+        accel -= skid * Self.brakeDecel
+        accel -= abs(yawRate) * speed * Self.turnScrub
+        accel -= wallDepth * 2.5
+        // Below cruising speed you "push" harder, so you're back up to pace fast.
+        accel += Self.lowSpeedPush * clamp((18 - speed) / 5, 0, 1) * max(0, downhill)
+        speed += accel * dt
+        if speed > Self.maxSpeed { speed = max(Self.maxSpeed, speed - 3 * dt) }
+        speed = max(0, speed)
+        if downhill > 0.5 && speed < 9 && skid < 0.3 { speed = min(9, speed + 6 * dt) }
+
+        let chatterTarget = clamp((abs(latAcc) - 18) / 30, 0, 1) * clamp(speed / Self.maxSpeed, 0, 1)
+            + skid * clamp(speed / 15, 0, 1) * 0.8
+        edgeChatter = approach(edgeChatter, clamp(chatterTarget, 0, 1), rate: 12, dt: realDt)
 
         position.x += sin(heading) * speed * dt
         position.z -= cos(heading) * speed * dt
         keepInsideRun(&position, bounceHeading: true)
 
         // Kicker launch: we were on a ramp and just went past its lip.
-        if let k = onKickerBefore, position.z < k.zLip {
+        if let k = onKicker, position.z < k.zLip {
             launch(from: k, input: input)
             return
         }
         if course.kicker(atX: position.x, z: position.z) == nil { earlyToss = false }
         position.y = course.groundHeight(x: position.x, z: position.z)
 
+        // Pop anticipation: last ~0.5 s before a lip.
+        var anticipation = 0.0
+        for k in course.kickers where abs(position.x - k.x) <= k.width / 2 + 0.5
+            && position.z >= k.zLip && position.z <= k.zStart + 12 {
+            let t = (position.z - k.zLip) / max(speed, 1)
+            anticipation = max(anticipation, clamp(1 - t / 0.5, 0, 1))
+        }
+        popAnticipation = approach(popAnticipation, anticipation, rate: 14, dt: realDt)
+
         // Rails and boxes at ground level.
+        var touching: Int?
         for (i, r) in course.rails.enumerated() where position.z <= r.zStart && position.z >= r.zEnd {
             let lateral = abs(position.x - r.x)
             if r.isBox {
                 if lateral < r.width / 2 + 0.3 {
                     if r.zStart - position.z < 4 {
-                        snapToRail(i, input: input)
+                        yawAtTakeoff = groundYawRef
+                        snapToRail(i, yaw: 0, late: false)
                     } else {
-                        bail("Hit the box")
+                        bail("Hit the box", severity: 1)
                     }
                     return
                 }
             } else if lateral < 0.4 {
-                bail("Ate the rail")
-                return
+                touching = i
+                if let rc = railContact, rc.index == i {
+                    if clock - rc.time > Self.railLatePopGrace {
+                        railContact = nil
+                        bail("Ate the rail", severity: 0.9)
+                        return
+                    }
+                } else {
+                    railContact = (i, clock)
+                }
             }
         }
+        if touching == nil { railContact = nil }
 
         if position.z <= course.finishZ {
             state = .finished
@@ -339,11 +675,68 @@ final class GameSim {
             return
         }
 
-        pose.crouch = approach(pose.crouch, max(0, lean) * 0.55, rate: 8, dt: realDt)
-        pose.bodyLean = approach(pose.bodyLean, steer * 22, rate: 8, dt: realDt)
-        pose.slideYaw = approach(pose.slideYaw, 0, rate: 10, dt: realDt)
+        // Pose.
+        let crouchTarget = max(tuck * 0.55, popAnticipation * 0.6)
+        pose.crouch = max(approach(pose.crouch, crouchTarget, rate: 10, dt: realDt), landingCompression)
+        let wobble = sketchyWobble * 18 * sin(wobblePhase)
+        pose.bodyLean = approach(pose.bodyLean, clamp(carveLean * 0.7 + steer * 14 + wobble, -45, 45),
+                                 rate: 12, dt: realDt)
+        let skidYaw = skid * 50 * (heading < -0.05 ? -1 : 1)
+        pose.slideYaw = approach(pose.slideYaw, skidYaw, rate: 10, dt: realDt)
+        pose.spin = 0
+        pose.flip = 0
+        pose.roll = 0
         pose.grab = nil
-        if regripTimer <= 0 { hint = nil }
+        if regripTimer <= 0 { hint = popAnticipation > 0.35 && lipPopBuffer == nil ? "POP!" : nil }
+    }
+
+    /// Soft walls: the last few metres before the edge of the run gently steer
+    /// you back in and scrub a little speed (deep powder), so you rarely hit the
+    /// hard limit.
+    private func applySoftWalls(_ target: Double) -> Double {
+        let limit = course.halfWidth - 0.8
+        let zone = 4.5
+        let a = abs(position.x)
+        guard a > limit - zone else {
+            wallDepth = 0
+            return target
+        }
+        let depth = clamp((a - (limit - zone)) / zone, 0, 1)
+        wallDepth = depth
+        let outward: Double = position.x > 0 ? 1 : -1
+        return target - outward * depth * depth * 1.4
+    }
+
+    /// Steering assist: when you're roughly lined up with a feature and not
+    /// steering hard, gently pull onto its line. Hard input always wins.
+    private func applyAssist(_ target: Double) -> Double {
+        assistAmount = 0
+        let input = abs(steer)
+        guard input < Self.assistReleaseSteer else { return target }
+        guard let f = course.nextFeature(fromZ: position.z, minAhead: 2, maxAhead: 42) else { return target }
+        let off = position.x - f.x
+        let capture: Double
+        let aimX: Double
+        switch f.kind {
+        case .kicker:
+            capture = f.halfWidth + 3.5
+            let inner = max(0, f.halfWidth - 1.3)
+            aimX = f.x + clamp(off, -inner, inner)
+        case .rail:
+            capture = 3.2
+            aimX = f.x
+        case .box:
+            capture = f.halfWidth + 3.0
+            aimX = f.x + clamp(off, -f.halfWidth * 0.4, f.halfWidth * 0.4)
+        }
+        guard abs(off) < capture else { return target }
+        let dz = position.z - f.zStart
+        let aimHeading = atan2(aimX - position.x, max(dz * 0.5, 4))
+        let falloff = 1 - abs(off) / capture
+        let distFade = dz > 30 ? clamp((42 - dz) / 12, 0, 1) : 1
+        let w = Self.assistStrength * (1 - input / Self.assistReleaseSteer) * (0.35 + 0.65 * falloff) * distFade
+        assistAmount = w
+        return lerp(target, aimHeading, w)
     }
 
     private func keepInsideRun(_ p: inout Vec3, bounceHeading: Bool) {
@@ -351,8 +744,9 @@ final class GameSim {
         if abs(p.x) > limit {
             p.x = limit * (p.x > 0 ? 1 : -1)
             if bounceHeading && (heading * p.x) > 0 {
-                heading = -heading * 0.3
-                speed *= 0.97
+                // Slide along the wall instead of pinballing off it.
+                heading *= 0.25
+                speed *= 0.985
             }
             if !bounceHeading { velocity.x = 0 }
         }
@@ -365,79 +759,126 @@ final class GameSim {
         grabActive = nil
         grabTime = 0
         bestGrab = nil
-        airTimeSinceCatch = 0
+        airTime = 0
+        apexEmitted = false
+        trickProgress = 0
+        tossLiveLatest = nil
+        lipPopped = false
+        lipCoyoteUntil = -10
+        railCoyoteUntil = -10
+        railContact = nil
     }
 
-    private func ollie(vy: Double) {
-        velocity = Vec3(sin(heading) * speed, vy, -cos(heading) * speed)
+    private func ollieVy(_ strength: Double) -> Double {
+        lerp(Self.ollieMinVy, Self.ollieMaxVy, clamp(strength, 0, 1))
+    }
+
+    private func ollie(strength: Double, input: SimInput) {
+        velocity = Vec3(sin(heading) * speed, ollieVy(strength), -cos(heading) * speed)
         state = .air
         airKind = .ollie
         trickPhase = .none
         resetAirTracking()
+        yawAtTakeoff = 0
+        takeoffByLift = true
         pose.crouch = 0.4
-        emit(.ollie(strength: 1))
+        pose.slideYaw = 0
+        emit(.ollie(strength: clamp(strength, 0, 1)))
+        // The same flick can start a spin-in-hand straight away.
+        if input.events.contains(.tossStart) { beginToss() }
+    }
+
+    /// Extra pop at a kicker lip. `timing` = real seconds between the lift and the lip.
+    private func lipPop(strength: Double, timing: Double) -> Double {
+        let perfect = abs(timing) <= Self.perfectPopWindow
+        var extra = lerp(Self.lipPopMinVy, Self.lipPopMaxVy, clamp(strength, 0, 1))
+        if perfect { extra *= Self.perfectPopMultiplier }
+        lipPopped = true
+        emit(.ollie(strength: clamp(strength, 0, 1)))
+        if perfect {
+            emit(.perfectPop)
+            addPopup("PERFECT POP", "", .info)
+        }
+        return extra
     }
 
     private func launch(from k: Kicker, input: SimInput) {
-        let vy = speed * k.rampSlope * 1.2
-        velocity = Vec3(sin(heading) * speed, vy, -cos(heading) * speed)
+        var vy = speed * k.rampSlope * 1.2
         position.y = k.height
         state = .air
         airKind = .kicker
         resetAirTracking()
-        if earlyToss && input.inFreefall {
-            trickPhase = .tossing
+        launchClock = clock
+        yawAtTakeoff = input.yawSinceLift
+        takeoffByLift = false
+        emit(.kickerLaunch(speed: speed))
+        if let b = lipPopBuffer, clock - b.time <= Self.lipPopEarly {
+            vy += lipPop(strength: b.strength, timing: clock - b.time)
+        } else if input.events.contains(.lift) {
+            vy += lipPop(strength: input.liftStrength, timing: 0)
         } else {
-            trickPhase = .window(remaining: 1.0)
+            lipCoyoteUntil = clock + Self.lipCoyote
+        }
+        lipPopBuffer = nil
+        velocity = Vec3(sin(heading) * speed, vy, -cos(heading) * speed)
+        pose.slideYaw = 0
+        emit(.slowMoStart)
+        if earlyToss && input.inFreefall {
+            trickPhase = .window(remaining: Self.kickerWindow)
+            beginToss()
+        } else {
+            trickPhase = .window(remaining: Self.kickerWindow)
         }
         earlyToss = false
-        emit(.kickerLaunch(speed: speed))
     }
 
     // MARK: Air
 
+    private func beginToss() {
+        trickPhase = .tossing
+        tossLiveLatest = nil
+        trickProgress = 0
+        hint = nil
+        emit(.tossStart)
+    }
+
+    private func catchToss(_ rot: TossRotation) {
+        let trick = TrickBook.classify(rot, goofy: effectiveGoofy, ridingSwitch: ridingSwitch)
+        trickPhase = .playing(trick, rawSpin: rot.z, rawFlip: rot.x, rawRoll: rot.y)
+        emit(.tossCatch(quality: trick.quality))
+        endGrab()
+        playFrom = (pose.spin, pose.flip, pose.roll)
+        if trick.quality == .bail {
+            playTo = (rot.z, rot.x, rot.y)
+        } else {
+            playTo = (trick.spin, trick.flip, trick.roll)
+        }
+        let deltaDeg = max(abs(playTo.spin - playFrom.spin), abs(playTo.flip - playFrom.flip),
+                           abs(playTo.roll - playFrom.roll))
+        let remaining = predictAirTime()
+        playDuration = clamp(min(remaining * 0.88, 0.25 + 0.6 * deltaDeg / 360), 0.08, 3)
+        playT = 0
+        trickProgress = 0
+    }
+
     private func updateAir(_ dt: Double, _ realDt: Double, _ input: SimInput) {
-        // Trick phases (kicker airs only). These run on real time.
-        if airKind == .kicker {
-            switch trickPhase {
-            case .window(let remaining):
-                hint = "TOSS IT!"
-                if input.inFreefall || input.events.contains(.tossStart) {
-                    trickPhase = .tossing
-                } else if remaining - realDt <= 0 {
-                    trickPhase = .straight
-                } else {
-                    trickPhase = .window(remaining: remaining - realDt)
-                }
-            case .tossing:
-                hint = nil
-                for e in input.events {
-                    if case .tossCatch(let rot, _) = e {
-                        let trick = TrickBook.classify(rot, goofy: effectiveGoofy, ridingSwitch: ridingSwitch)
-                        trickPhase = .playing(trick, rawSpin: rot.z, rawFlip: rot.x, rawRoll: rot.y)
-                        airTimeSinceCatch = 0
-                        airRemainingAtCatch = max(0.35, remainingAirTime())
-                        emit(.tossCatch(quality: trick.quality))
-                    } else if e == .tossCancel {
-                        trickPhase = .straight
-                    }
-                }
-            case .straight, .none, .playing:
-                break
+        airTime += dt
+
+        // Late pops: coyote time off a kicker lip or the end of a rail.
+        if input.events.contains(.lift) {
+            if airKind == .kicker && !lipPopped && clock <= lipCoyoteUntil {
+                velocity.y += lipPop(strength: input.liftStrength, timing: clock - launchClock)
+                lipCoyoteUntil = -10
+            } else if airKind == .ollie && clock <= railCoyoteUntil {
+                velocity.y = max(velocity.y, lerp(Self.railPopMinVy, Self.railPopMaxVy, input.liftStrength))
+                railCoyoteUntil = -10
+                yawAtTakeoff = 0
+                takeoffByLift = true
+                emit(.ollie(strength: clamp(input.liftStrength, 0, 1)))
             }
         }
 
-        if case .playing(let trick, let rs, let rf, let rr) = trickPhase {
-            hint = nil
-            airTimeSinceCatch += dt
-            let p = clamp(airTimeSinceCatch / (airRemainingAtCatch * 0.9), 0, 1)
-            let e = p * p * (3 - 2 * p)
-            let bail = trick.quality == .bail
-            pose.spin = (bail ? rs : trick.spin) * e
-            pose.flip = (bail ? rf : trick.flip) * e
-            pose.roll = (bail ? rr : trick.roll) * e
-            pose.crouch = approach(pose.crouch, 0.7, rate: 6, dt: realDt)
-        }
+        updateTrickPhase(dt, realDt, input)
 
         // Grabs: press and hold a zone, let go before you land.
         if grabsAllowed {
@@ -455,18 +896,64 @@ final class GameSim {
             }
             pose.grab = grabActive
             pose.crouch = approach(pose.crouch, grabActive != nil ? 1 : 0.45, rate: 10, dt: realDt)
+            pose.spin = approach(pose.spin, 0, rate: 10, dt: realDt)
         } else {
             pose.grab = nil
         }
+        pose.slideYaw = approach(pose.slideYaw, 0, rate: 10, dt: realDt)
+        let wobble = sketchyWobble * 18 * sin(wobblePhase)
+        pose.bodyLean = approach(pose.bodyLean, steer * 10 + wobble, rate: 6, dt: realDt)
 
-        // Ballistic motion in the slope frame.
+        // Air control: a little steering on straight airs (lines up landings and rails).
+        let canSteer = trickPhase == .none || trickPhase == .straight
+        if canSteer && !input.inFreefall {
+            readSteering(input, realDt)
+            let h = atan2(velocity.x, -velocity.z)
+            let target = steer * Self.maxCarve
+            let turn = clamp((target - h) * 3, -0.9, 0.9) * dt
+            let c = cos(turn), s = sin(turn)
+            let vx = velocity.x, vz = velocity.z
+            // Rotate the horizontal velocity (heading measured from -z toward +x).
+            velocity.x = vx * c - vz * s
+            velocity.z = vx * s + vz * c
+        }
+        heading = clamp(atan2(velocity.x, -velocity.z), -Self.headingLimit, Self.headingLimit)
+
+        // Rail magnetism in the air: if you're close to a rail line, drift onto it.
+        if airKind == .ollie || trickPhase == .straight {
+            for r in course.rails where position.z > r.zEnd + 1 && position.z < r.zStart + 14 {
+                let dx = r.x - position.x
+                let reach = r.isBox ? r.width / 2 + 2.2 : 2.4
+                guard abs(dx) < reach else { continue }
+                if abs(steer) > 0.5 && (steer > 0) != (dx > 0) { continue }
+                velocity.x = approach(velocity.x, clamp(dx * 4, -5, 5), rate: 5, dt: dt)
+                break
+            }
+        }
+
+        // Ballistic motion in the slope frame, with hang time at the apex.
         let g = Self.gravityAccel * Self.airGravityScale
-        velocity.y -= g * cos(course.slopeAngle) * dt
+        let vyBefore = velocity.y
+        velocity.y -= g * Self.airGravityProfile(velocity.y) * cos(course.slopeAngle) * dt
         velocity.z -= g * sin(course.slopeAngle) * dt
         position += velocity * dt
         keepInsideRun(&position, bounceHeading: false)
 
-        if trickPhase == .tossing || trickPhase.isWindow { return }
+        if !apexEmitted && vyBefore > 0 && velocity.y <= 0 {
+            apexEmitted = true
+            let h = heightAboveGround
+            if h > 0.6 { emit(.apex(height: h)) }
+        }
+
+        if (trickPhase == .tossing && airKind == .kicker) || trickPhase.isWindow {
+            // Never land mid-toss / mid-window; just don't sink into the snow.
+            let ground = course.groundHeight(x: position.x, z: position.z)
+            if position.y < ground {
+                position.y = ground
+                velocity.y = max(velocity.y, 0)
+            }
+            return
+        }
 
         // Land on a rail / box?
         if airKind == .ollie || trickPhase == .straight {
@@ -478,7 +965,8 @@ final class GameSim {
                    velocity.y <= 0.3 {
                     endGrab()
                     bestGrab = nil
-                    snapToRail(i, input: input)
+                    snapToRail(i, yaw: input.yawSinceLift - yawAtTakeoff, late: false)
+                    grind.yawRef = yawAtTakeoff
                     return
                 }
             }
@@ -491,102 +979,294 @@ final class GameSim {
         }
     }
 
+    private func updateTrickPhase(_ dt: Double, _ realDt: Double, _ input: SimInput) {
+        var caught: TossRotation?
+        var cancelled = false
+        for e in input.events {
+            if case .tossCatch(let rot, _) = e { caught = rot }
+            if e == .tossCancel { cancelled = true }
+        }
+
+        switch trickPhase {
+        case .window(let remaining):
+            hint = "TOSS IT!"
+            if let rot = caught {
+                beginToss()
+                catchToss(rot)
+            } else if input.inFreefall || input.events.contains(.tossStart) {
+                beginToss()
+            } else if remaining - realDt <= 0 {
+                trickPhase = .straight
+                hint = nil
+            } else {
+                trickPhase = .window(remaining: remaining - realDt)
+            }
+        case .none where airKind == .ollie:
+            // Spin-in-hand off a normal ollie / rail pop.
+            if let rot = caught {
+                beginToss()
+                catchToss(rot)
+            } else if input.events.contains(.tossStart) {
+                beginToss()
+            }
+        default:
+            break
+        }
+
+        if trickPhase == .tossing {
+            hint = nil
+            if let live = input.tossLive { tossLiveLatest = live }
+            if let rot = caught {
+                catchToss(rot)
+            } else if cancelled {
+                trickPhase = airKind == .kicker ? .straight : .none
+            } else if let live = tossLiveLatest {
+                // Kicker: the phone is in the air and you can't watch the screen, so
+                // only pre-wind (a hint of the direction) and save the full rotation
+                // for the playback right after the catch, when you're looking.
+                // Ollie spin-in-hand: you can see it, so mirror it 1:1.
+                let kicker = airKind == .kicker
+                let f = kicker ? 0.2 : 1.0
+                let cap = kicker ? 60.0 : 3600
+                pose.spin = approach(pose.spin, clamp(live.z * f, -cap, cap), rate: 16, dt: realDt)
+                pose.flip = approach(pose.flip, clamp(live.x * f, -cap, cap), rate: 16, dt: realDt)
+                pose.roll = approach(pose.roll, clamp(live.y * f, -cap, cap), rate: 16, dt: realDt)
+            }
+            pose.crouch = approach(pose.crouch, 0.8, rate: 8, dt: realDt)
+        }
+
+        if case .playing = trickPhase {
+            hint = nil
+            playT += dt
+            let p = clamp(playT / playDuration, 0, 1)
+            trickProgress = p
+            // Ease-out: whip through the rotation, settle just before touchdown.
+            let e = 1 - pow(1 - p, 2.6)
+            pose.spin = lerp(playFrom.spin, playTo.spin, e)
+            pose.flip = lerp(playFrom.flip, playTo.flip, e)
+            pose.roll = lerp(playFrom.roll, playTo.roll, e)
+            // Tuck through the rotation, extend to spot the landing.
+            pose.crouch = approach(pose.crouch, p < 0.85 ? 0.75 : 0.35, rate: 8, dt: realDt)
+        }
+    }
+
     private func endGrab() {
         if let active = grabActive {
             if bestGrab == nil || grabTime > bestGrab!.time {
                 bestGrab = (active, grabTime)
             }
+            emit(.grabEnd(seconds: grabTime))
         }
         grabActive = nil
         grabHold = 0
         grabTime = 0
     }
 
-    /// Seconds until we hit the (flat) landing, in sim time.
-    private func remainingAirTime() -> Double {
-        let a = Self.gravityAccel * Self.airGravityScale * cos(course.slopeAngle)
-        let vy = velocity.y
-        let y = max(0, position.y)
-        return (vy + sqrt(vy * vy + 2 * a * y)) / a
+    /// Seconds (sim) until we touch down, following the same gravity profile.
+    private func predictAirTime() -> Double {
+        let g = Self.gravityAccel * Self.airGravityScale
+        let h = 1.0 / 120
+        var p = position
+        var v = velocity
+        var t = 0.0
+        while t < 4 {
+            v.y -= g * Self.airGravityProfile(v.y) * cos(course.slopeAngle) * h
+            v.z -= g * sin(course.slopeAngle) * h
+            p += v * h
+            t += h
+            if v.y <= 0 && p.y <= course.groundHeight(x: p.x, z: p.z) { break }
+        }
+        return t
     }
 
     private func land(input: SimInput) {
+        let impactVy = max(0, -velocity.y)
+        let impact = clamp((impactVy - 1.5) / 11, 0, 1)
         let horizontal = sqrt(velocity.x * velocity.x + velocity.z * velocity.z)
-        heading = clamp(atan2(velocity.x, -velocity.z), -1.25, 1.25)
-        speed = horizontal * 0.97
+        heading = clamp(atan2(velocity.x, -velocity.z), -Self.headingLimit, Self.headingLimit)
+        speed = min(horizontal * 0.97, Self.maxSpeed + 1)
 
-        if case .playing(let trick, _, _, _) = trickPhase {
-            if trick.quality == .bail {
-                bail(trick.residual > 120 ? "Way off the rotation" : "Under-rotated")
-                return
-            }
-            award(trick.name, trick.points, sketchy: trick.quality == .sketchy)
-            if trick.switchesStance { ridingSwitch.toggle() }
-            regripTimer = 1.0
-        } else {
-            if grabActive != nil {
-                bail("Held the grab too long")
-                return
-            }
-            endGrab()
-            if let g = bestGrab {
-                award(TrickBook.grabName(g.zone, goofy: effectiveGoofy), TrickBook.grabPoints(holdTime: g.time), sketchy: false)
-            } else if airKind == .kicker {
-                award("Straight Air", 50, sketchy: false)
+        var trick: TossTrick?
+        var regrip = 0.0
+        switch trickPhase {
+        case .playing(let t, _, _, _):
+            trick = t
+            regrip = airKind == .kicker ? Self.regripKicker : Self.regripOllie
+        case .tossing:
+            // Touched down mid-spin (ollie spin-in-hand): read what we have so far.
+            let rot = tossLiveLatest ?? TossRotation(x: 0, y: 0, z: input.yawSinceLift - yawAtTakeoff)
+            trick = TrickBook.classify(rot, goofy: effectiveGoofy, ridingSwitch: ridingSwitch)
+            regrip = Self.regripOllie
+        default:
+            // Slow wrist twist that never registered as a toss: use the yaw.
+            let yaw = input.yawSinceLift - yawAtTakeoff
+            if airKind == .ollie && takeoffByLift && abs(yaw) >= 135 && grabActive == nil {
+                trick = TrickBook.classify(TossRotation(x: 0, y: 0, z: yaw), goofy: effectiveGoofy,
+                                           ridingSwitch: ridingSwitch)
+                regrip = Self.regripOllie
             }
         }
 
+        // Ollie airs: a half-hearted twist (under 135° on every axis — e.g. a
+        // boardslide twist that missed the rail) is never a slam, just a wobbly landing.
+        var shifty = false
+        if airKind == .ollie, let t = trick, t.quality == .bail {
+            let raw: TossRotation
+            if case .playing(_, let rs, let rf, let rr) = trickPhase {
+                raw = TossRotation(x: rf, y: rr, z: rs)
+            } else {
+                raw = tossLiveLatest ?? TossRotation(x: 0, y: 0, z: input.yawSinceLift - yawAtTakeoff)
+            }
+            if max(abs(raw.x), abs(raw.y), abs(raw.z)) < 135 {
+                trick = nil
+                shifty = true
+            }
+        }
+
+        let quality: LandingQuality
+        if let t = trick {
+            if t.quality == .bail {
+                emit(.land(quality: .bail, impact: impact))
+                let reason: String
+                if trickPhase == .tossing {
+                    reason = "Still spinning"
+                } else {
+                    reason = t.underRotated ? "Under-rotated" : "Over-rotated"
+                }
+                bail(reason, severity: clamp(0.6 + t.residual / 300, 0.6, 1))
+                return
+            }
+            quality = t.quality
+            emit(.land(quality: quality, impact: impact))
+            if t.perfect { emit(.perfectLanding) }
+            award(t.name, t.points, quality: quality, category: TrickBook.category(of: t), perfect: t.perfect)
+            if t.switchesStance { ridingSwitch.toggle() }
+            regripTimer = max(regripTimer, regrip)
+            if t.perfect {
+                boost(Self.perfectLandBoost)
+            } else if quality == .clean {
+                boost(Self.cleanLandBoost)
+            } else {
+                speed = max(8, speed - Self.sketchyLandLoss)
+                sketchyWobble = 1
+            }
+        } else {
+            if grabActive != nil {
+                emit(.land(quality: .bail, impact: impact))
+                bail("Held the grab too long", severity: 0.8)
+                return
+            }
+            endGrab()
+            quality = shifty ? .sketchy : .clean
+            emit(.land(quality: quality, impact: impact))
+            if shifty {
+                sketchyWobble = 1
+                regripTimer = max(regripTimer, Self.regripOllie)
+            }
+            if let g = bestGrab {
+                award(TrickBook.grabName(g.zone, goofy: effectiveGoofy), TrickBook.grabPoints(holdTime: g.time),
+                      quality: .clean, category: .grab)
+                boost(Self.cleanLandBoost * 0.7)
+            } else if airKind == .kicker {
+                award("Straight Air", 50, quality: .clean, category: .air)
+            }
+        }
+
+        landingCompression = clamp(0.25 + impact * 0.75 + (quality == .sketchy ? 0.2 : 0), 0, 1)
+        pose.crouch = max(pose.crouch, landingCompression)
         pose.spin = 0
         pose.flip = 0
         pose.roll = 0
         pose.grab = nil
         trickPhase = .none
+        trickProgress = 0
         state = .riding
-        emit(.land(quality: .clean, impact: 0.5))
+        airTime = 0
+        yawRate = 0
+    }
+
+    private func boost(_ amount: Double) {
+        let before = speed
+        speed = min(speed + amount, Self.maxSpeed + 1.5)
+        let added = speed - before
+        if added > 0.05 {
+            speedBoost = clamp(added / Self.perfectLandBoost, 0.3, 1)
+            emit(.speedBoost(amount: added))
+        }
     }
 
     // MARK: Rails
 
-    private func snapToRail(_ index: Int, input: SimInput) {
+    /// `yaw`: degrees the phone turned flat since takeoff (spin-on / slide type).
+    private func snapToRail(_ index: Int, yaw: Double, late: Bool) {
         let r = course.rails[index]
+        let wasAir = state == .air
         state = .grind
         grind = GrindState()
         grind.railIndex = index
-        grind.yawAtSnap = input.yawSinceLift
+        grind.yawAtSnap = yaw
+        grind.yawRef = yawAtTakeoff
         grind.phase = Double(index) * 1.37 + clock
-        speed = max(5, sqrt(velocity.x * velocity.x + velocity.z * velocity.z), speed)
+        let horizontal = sqrt(velocity.x * velocity.x + velocity.z * velocity.z)
+        speed = max(5, wasAir ? horizontal : 0, speed)
         velocity = .zero
         position.y = r.height
         trickPhase = .none
+        trickProgress = 0
         pose.grab = nil
-        if let s = TrickBook.slide(forYaw: input.yawSinceLift, goofy: effectiveGoofy, final: false) {
-            grind.kind = s.0
-            grind.sketchy = s.sketchy
+        pose.spin = 0
+        pose.flip = 0
+        pose.roll = 0
+        railContact = nil
+        if let s = TrickBook.slideSpinOn(yaw: yaw, goofy: effectiveGoofy, final: false) {
+            applySlide(s)
         } else {
             grind.lockTimer = 0.25
         }
+        if late { grind.sketchy = true }
+        lastRailWarn = -10
+        lastRailWarnBucket = -1
         emit(.railLock(grind.kind ?? .fiftyFifty, onBox: r.isBox))
+    }
+
+    private func applySlide(_ s: (kind: SlideKind, sketchy: Bool, spinOn: Int, switches: Bool)) {
+        grind.kind = s.kind
+        grind.sketchy = s.sketchy
+        grind.spinOn = s.spinOn
+        if s.switches { ridingSwitch.toggle() }
+        // The slide's own angle, after any whole half-turns of spin-on.
+        if s.spinOn >= 180 {
+            let half = floor((abs(grind.yawAtSnap) + 45) / 180) * 180
+            grind.yawAtSnap -= grind.yawAtSnap < 0 ? -half : half
+        }
     }
 
     private func updateGrind(_ dt: Double, _ realDt: Double, _ input: SimInput) {
         let r = course.rails[grind.railIndex]
+        let relYaw = input.yawSinceLift - grind.yawRef
 
         if grind.kind == nil {
             grind.lockTimer -= realDt
-            if let s = TrickBook.slide(forYaw: input.yawSinceLift, goofy: effectiveGoofy, final: grind.lockTimer <= 0) {
-                grind.kind = s.0
-                grind.sketchy = s.sketchy
-                grind.yawAtSnap = input.yawSinceLift
+            if let s = TrickBook.slideSpinOn(yaw: relYaw, goofy: effectiveGoofy, final: grind.lockTimer <= 0) {
+                grind.yawAtSnap = relYaw
+                applySlide(s)
             }
         }
 
         position.x = approach(position.x, r.x, rate: 18, dt: dt)
         heading = approach(heading, 0, rate: 12, dt: dt)
         let gs = Self.gravityAccel * sin(course.slopeAngle)
-        speed = clamp(speed + (gs - (r.isBox ? 0.6 : 0.4)) * dt, 5, 24)
+        speed = max(5, speed + (gs - (r.isBox ? 0.6 : 0.4)) * dt)
+        // Grind speed tops out at 24 m/s (feel unchanged); bleed down to it smoothly.
+        if speed > 24 { speed = approach(speed, 24, rate: 5, dt: dt) }
         position.z -= speed * dt
         position.y = r.height
         grind.time += dt
+        edge = approach(edge, 0, rate: 10, dt: realDt)
+        carveLean = approach(carveLean, 0, rate: 10, dt: realDt)
+        tuck = approach(tuck, 0, rate: 10, dt: realDt)
+        skid = approach(skid, 0, rate: 10, dt: realDt)
+        edgeChatter = approach(edgeChatter, 0, rate: 10, dt: realDt)
 
         if let kind = grind.kind {
             let target: Double = kind == .fiftyFifty ? 0 : (grind.yawAtSnap >= 0 ? 90 : -90)
@@ -615,34 +1295,69 @@ final class GameSim {
                 balance = lean
                 pose.bodyLean = clamp(lean * 1.4, -40, 40)
                 if abs(lean) > 25 {
-                    bail("Lost it on the rail")
+                    bail("Lost it on the rail", severity: 0.7)
                     return
+                }
+                // Balance warnings, rate-limited, re-fired sooner when it gets worse.
+                let danger = abs(lean) / 25
+                if danger > 0.55 {
+                    let sev = clamp((danger - 0.55) / 0.45, 0, 1)
+                    let bucket = Int(sev * 4)
+                    let gap = clock - lastRailWarn
+                    if gap > 0.35 || (bucket > lastRailWarnBucket && gap > 0.12) {
+                        emit(.railBalanceWarning(severity: sev))
+                        lastRailWarn = clock
+                        lastRailWarnBucket = bucket
+                    }
+                } else {
+                    lastRailWarnBucket = -1
                 }
             }
         }
 
         let popped = input.events.contains(.lift) && grind.time > 0.25
         if position.z <= r.zEnd || popped {
-            let kind = grind.kind ?? .fiftyFifty
-            award(TrickBook.slideName(kind, onBox: r.isBox),
-                  TrickBook.slidePoints(kind: kind, time: grind.time, sketchy: grind.sketchy),
-                  sketchy: grind.sketchy)
-            balance = 0
-            velocity = Vec3(0, popped ? 4.3 : 1.4, -speed)
-            state = .air
-            airKind = .ollie
-            trickPhase = .none
-            resetAirTracking()
-            hint = nil
+            exitRail(r, popped: popped, input: input)
         }
+    }
+
+    private func exitRail(_ r: Rail, popped: Bool, input: SimInput) {
+        let kind = grind.kind ?? .fiftyFifty
+        let slide = TrickBook.slideName(kind, onBox: r.isBox)
+        let name = TrickBook.spinOnName(grind.spinOn, slide: slide)
+        var points = TrickBook.slidePoints(kind: kind, time: grind.time, sketchy: grind.sketchy)
+            + TrickBook.spinOnBonus(grind.spinOn)
+        if popped { points = Int((Double(points) * 1.1).rounded()) }
+        award(name, points, quality: grind.sketchy ? .sketchy : .clean, category: .grind)
+        emit(.railExit(popped: popped))
+        balance = 0
+        let vy = popped ? lerp(Self.railPopMinVy, Self.railPopMaxVy, clamp(input.liftStrength, 0, 1)) : 1.4
+        velocity = Vec3(0, vy, -speed)
+        state = .air
+        airKind = .ollie
+        trickPhase = .none
+        resetAirTracking()
+        if popped {
+            yawAtTakeoff = 0
+            takeoffByLift = true
+            emit(.ollie(strength: clamp(input.liftStrength, 0, 1)))
+        } else {
+            yawAtTakeoff = input.yawSinceLift
+            takeoffByLift = false
+            railCoyoteUntil = clock + Self.railCoyote
+        }
+        if !grind.sketchy { boost(Self.railExitBoost) }
+        // Spun onto the rail: the phone's now held differently, so re-check the grip on landing.
+        if grind.spinOn >= 180 { regripTimer = max(regripTimer, Self.regripKicker) }
+        hint = nil
     }
 
     // MARK: Bails
 
-    private func bail(_ reason: String) {
+    private func bail(_ reason: String, severity: Double) {
         state = .bailed
         bailTimer = 1.8
-        combo = 1
+        dropCombo()
         comboTimer = 0
         balance = 0
         trickPhase = .none
@@ -654,7 +1369,8 @@ final class GameSim {
         pose.tumbleAxis = ax
         pose.tumbleAngle = 0
         addPopup("STACKED IT", reason.uppercased(), .bail)
-        emit(.bail(severity: 1))
+        emit(.bail(severity: clamp(severity, 0, 1)))
+        landingCompression = 1
 
         let uphillFeatures = course.featureStarts.filter { $0 > position.z }
         if let nearest = uphillFeatures.min() {
@@ -679,12 +1395,13 @@ final class GameSim {
         if bailTimer <= 0 {
             position = Vec3(0, 0, respawnZ)
             heading = 0
-            speed = 13
+            speed = Self.startSpeed
             velocity = .zero
             ridingSwitch = false
             pose = RiderPose()
             regripTimer = 0.6
             state = .riding
+            resetFeel()
             addPopup("GO AGAIN", "", .info)
         }
     }
@@ -696,27 +1413,64 @@ final class GameSim {
         keepInsideRun(&position, bounceHeading: false)
         pose.crouch = approach(pose.crouch, 0, rate: 4, dt: dt)
         pose.bodyLean = approach(pose.bodyLean, 0, rate: 4, dt: dt)
+        pose.slideYaw = approach(pose.slideYaw, 0, rate: 4, dt: dt)
+        edge = 0
+        edgeChatter = 0
     }
 
     // MARK: Scoring
 
-    private func award(_ name: String, _ points: Int, sketchy: Bool) {
-        if clock - lastLandClock < Self.comboWindow {
-            combo = min(combo + 1, 5)
+    private func dropCombo() {
+        if combo > 1 { emit(.comboLost) }
+        combo = 1
+        comboChain = []
+        comboNames = []
+        lastNamedCombo = nil
+    }
+
+    private func award(_ name: String, _ points: Int, quality: LandingQuality, category: TrickCategory,
+                       perfect: Bool = false) {
+        let continuing = comboTimer > 0 && !comboChain.isEmpty
+        let previousCombo = combo
+        if continuing {
+            combo = min(combo + 1, Self.maxCombo)
         } else {
             combo = 1
+            comboChain = []
+            comboNames = []
+            lastNamedCombo = nil
         }
-        lastLandClock = clock
         comboTimer = Self.comboWindow
-        let total = points * combo
+        comboChain.append(category)
+
+        // Variety: the same trick again soon is worth less.
+        let repeats = recentTricks.filter { $0 == name }.count
+        let variety = TrickBook.varietyFactor(repeats: repeats)
+        recentTricks.append(name)
+        if recentTricks.count > 6 { recentTricks.removeFirst(recentTricks.count - 6) }
+
+        let base = Int((Double(points) * variety).rounded())
+        let total = base * combo
         score += total
         tricksLanded += 1
         if bestTrick == nil || total > bestTrick!.points {
             bestTrick = (name, total)
         }
-        let sub = "+\(total)" + (combo > 1 ? "  X\(combo)" : "")
+        var sub = "+\(total)" + (combo > 1 ? "  X\(combo)" : "")
+        if perfect { sub += "  PERFECT" }
+        if variety < 0.99 { sub += "  REPEAT" }
+        let sketchy = quality == .sketchy
         addPopup(sketchy ? "SKETCHY " + name.uppercased() : name.uppercased(), sub, sketchy ? .sketchy : .trick)
-        emit(.trickAwarded(name: name, points: total, combo: combo, quality: sketchy ? .sketchy : .clean))
+        emit(.trickAwarded(name: name, points: total, combo: combo, quality: quality))
+        if combo > previousCombo && continuing { emit(.comboUp(combo)) }
+
+        if let named = TrickBook.comboName(comboChain), !comboNames.contains(named.name) {
+            comboNames.insert(named.name)
+            lastNamedCombo = named.name
+            score += named.bonus
+            addPopup(named.name.uppercased(), "+\(named.bonus) COMBO", .info)
+            emit(.namedCombo(name: named.name, bonus: named.bonus))
+        }
     }
 
     private func emit(_ e: FeelEvent) { frameEvents.append(e) }
@@ -725,15 +1479,31 @@ final class GameSim {
     var feelState: FeelState {
         var f = FeelState()
         f.speed = speed
-        f.speed01 = clamp(speed / 30, 0, 1)
-        f.carve = clamp(steer, -1, 1)
+        f.speed01 = clamp(speed / Self.maxSpeed, 0, 1)
+        f.carve = state == .riding ? clamp(edge, -1, 1) : 0
         f.onGround = state == .riding
         f.airborne = state == .air
         f.grinding = state == .grind
         f.balance01 = clamp(balance / 25, -1, 1)
-        if case .window = trickPhase { f.slowMo = true }
-        if case .tossing = trickPhase { f.tossing = true }
+        if case .window = trickPhase, state == .air { f.slowMo = true }
+        if case .tossing = trickPhase, state == .air { f.tossing = true }
         f.timeScale = timeScale
+        f.edgeChatter = state == .riding ? edgeChatter : 0
+        f.skid = state == .riding ? skid : 0
+        f.tuck = state == .riding ? tuck : 0
+        f.carveLean = state == .riding ? carveLean : 0
+        f.airborneTime = state == .air ? airTime : 0
+        f.heightAboveGround = heightAboveGround
+        f.verticalSpeed = state == .air ? velocity.y : 0
+        f.slowMoBlend = slowMoBlend
+        f.landingCompression = landingCompression
+        f.popAnticipation = popAnticipation
+        f.speedBoost = speedBoost
+        f.trickProgress = trickProgress
+        f.spinRate = spinRate
+        f.grabbing = grabActive != nil && state == .air
+        f.railDanger = state == .grind ? clamp(abs(balance) / 25, 0, 1) : 0
+        f.comboHeat = combo > 1 ? clamp(comboTimer / Self.comboWindow, 0, 1) : 0
         return f
     }
 

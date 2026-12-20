@@ -23,8 +23,16 @@ final class GameWorld {
     private var camPos = SIMD3<Float>(0, 0, 0)
     private var camDir = SIMD3<Float>(0, 0, -1)
     private var swingBlend: Float = 0
+    private var slowBlend: Float = 0      // eased 0...1 for slow-mo zoom / dutch angle
     private var camLook = SIMD3<Float>(0, 0, -1)
     private var hasCameraState = false
+    private var baseFov: Double = 62
+
+    // Game-feel layers (all pooled, built once).
+    private let fx = ParticlesFX()
+    private let speedLines = SpeedLines()
+    private var juice = CameraJuice()
+    private var lastState: RiderState = .countdown
 
     init(course: Course) {
         self.course = course
@@ -50,9 +58,10 @@ final class GameWorld {
         }
         worldRoot.addChildNode(GameWorld.makeScenery(course))
 
-        // Rider + shadow.
+        // Rider + shadow + effects.
         worldRoot.addChildNode(shadowNode)
         worldRoot.addChildNode(rider.root)
+        worldRoot.addChildNode(fx.node)
 
         setupEnvironment()
         setupCamera()
@@ -65,10 +74,66 @@ final class GameWorld {
         let p = sim.position
         let riderLocal = SIMD3<Float>(Float(p.x), Float(p.y), Float(p.z))
         rider.root.simdPosition = riderLocal
-        rider.apply(pose: sim.pose, heading: sim.heading)
+        let feel = sim.feelState
+        let dt = Float(clamp(realDt, 0, 0.1))
+        fx.track(riderPos: riderLocal, heading: Float(sim.heading))
+
+        // Teleports (restart / respawn after a bail): drop lingering effects.
+        if (sim.state == .countdown && lastState != .countdown) || (lastState == .bailed && sim.state == .riding) {
+            fx.reset()
+            juice.reset()
+            speedLines.reset()
+        }
+        lastState = sim.state
+
+        // Discrete moments. `frameEvents` persists while paused (step isn't called), so
+        // only react when time actually moved this frame.
+        if realDt > 0 {
+            for e in sim.frameEvents {
+                handle(e, sim: sim)
+            }
+        }
+
+        // Rider animation runs on (mostly) real time so it stays snappy, but eases
+        // down with deep slow-mo so the toss moment reads as frozen.
+        var motion = RiderMotion()
+        motion.carve = feel.onGround ? Float(feel.carve) : 0
+        motion.speed01 = Float(feel.speed01)
+        motion.grinding = feel.grinding
+        motion.balance01 = Float(feel.balance01)
+        motion.airborne = feel.airborne
+        motion.anticipation = Float(feel.popAnticipation)
+        let animDt = dt * Float(max(0.3, min(1, sim.timeScale)))
+        rider.apply(pose: sim.pose, heading: sim.heading, motion: motion, dt: animDt)
+
+        // Continuous particles.
+        var fxIn = ParticlesFX.FrameInput()
+        fxIn.riderPos = riderLocal
+        fxIn.heading = Float(sim.heading)
+        fxIn.carve = Float(feel.carve)
+        fxIn.skid = Float(feel.skid)
+        fxIn.speed01 = Float(feel.speed01)
+        fxIn.onGround = feel.onGround && sim.state == .riding
+        if feel.grinding {
+            let onBox = isOnBox(sim: sim)
+            fxIn.grindingRail = !onBox
+            fxIn.grindingBox = onBox
+        }
+        fxIn.timeScale = Float(sim.timeScale)
+        fxIn.dt = dt
+        if dt > 0 { fx.update(fxIn) } else { fx.freeze() }
+
+        juice.update(dt: dt, carve: Float(feel.carve), onGround: feel.onGround)
+        if feel.edgeChatter > 0.05 {
+            juice.holdTrauma(Float(clamp(feel.edgeChatter, 0, 1)) * 0.3)
+        }
+        let speedIntensity = Float(max(clamp((sim.speed - 17) / 11, 0, 1), feel.speedBoost))
+        speedLines.update(dt: dt, intensity: sim.state == .riding || sim.state == .air ? speedIntensity : 0,
+                          timeScale: Float(sim.timeScale))
 
         updateShadow(sim: sim)
-        updateCamera(sim: sim, riderLocal: riderLocal, realDt: realDt, flipHorizonLock: flipHorizonLock)
+        updateCamera(sim: sim, riderLocal: riderLocal, realDt: realDt, flipHorizonLock: flipHorizonLock,
+                     slowMoBlend: Float(feel.slowMoBlend))
 
         // Snow follows the camera (yaw only, so it always falls straight down) and
         // slows down with the sim during slow-mo trick moments.
@@ -78,6 +143,98 @@ final class GameWorld {
         flatFwd = len > 1e-4 ? flatFwd / len : SIMD3<Float>(0, 0, -1)
         snowNode.simdPosition = camPos + flatFwd * 8 + SIMD3<Float>(0, 6, 0)
         snowSystem.speedFactor = CGFloat(max(0.03, sim.timeScale))
+    }
+
+    // MARK: - Event juice
+
+    private func handle(_ e: FeelEvent, sim: GameSim) {
+        switch e {
+        case .go:
+            juice.punchFOV(6)
+            speedLines.burst(0.6)
+        case .ollie(let strength):
+            let s = Float(clamp(strength, 0, 1))
+            rider.impulsePop(s)
+            juice.punchFOV(2.5 + 3 * s)
+            fx.popPuff()
+        case .kickerLaunch(let speed):
+            let s = Float(clamp(speed / 25, 0, 1))
+            rider.impulsePop(1)
+            juice.punchFOV(5 + 4 * s)
+            juice.addTrauma(0.12)
+            speedLines.burst(0.5 + 0.5 * s)
+            fx.popPuff()
+        case .tossCatch(let quality):
+            juice.punchFOV(quality == .bail ? 1 : 4)
+        case .land(let quality, let impact):
+            let i = Float(clamp(impact, 0, 1))
+            rider.impulseLand(i)
+            juice.addTrauma(0.14 + 0.36 * i + (quality == .sketchy ? 0.1 : 0))
+            juice.kickDip(i)
+            juice.punchFOV(-1.5 - 2.5 * i)
+            fx.landPuff(i)
+            fx.ring(strength: i)
+        case .perfectLanding:
+            juice.punchFOV(3)
+            fx.ring(strength: 1, gold: true)
+            fx.trickSparkle(1)
+        case .grabStart:
+            juice.punchFOV(1.5)
+        case .railLock(_, let onBox):
+            rider.impulseLand(0.35)
+            juice.addTrauma(0.16)
+            juice.kickDip(0.2)
+            if !onBox { fx.sparkBurst() } else { fx.landPuff(0.1) }
+        case .railBalanceWarning(let severity):
+            // Continuous warning: hold a tiny tremble, never stack it up.
+            juice.holdTrauma(Float(clamp(severity, 0, 1)) * 0.22)
+        case .railExit(let popped):
+            if popped {
+                rider.impulsePop(0.8)
+                juice.punchFOV(3.5)
+                fx.popPuff()
+            }
+        case .trickAwarded(_, let points, _, let quality):
+            if quality != .sketchy {
+                fx.trickSparkle(Float(clamp(Double(points) / 1500, 0, 1)))
+            }
+        case .perfectPop:
+            juice.punchFOV(3)
+            speedLines.burst(0.6)
+            fx.ring(strength: 0.4, gold: true)
+        case .edgeChange(let intensity):
+            fx.sprayBurst(Float(clamp(intensity, 0, 1)))
+        case .speedBoost(let amount):
+            let a = Float(clamp(amount / 3, 0.2, 1))
+            juice.punchFOV(3 + 4 * a)
+            speedLines.burst(0.5 + 0.5 * a)
+        case .namedCombo:
+            fx.trickSparkle(1)
+            juice.punchFOV(2)
+        case .bail(let severity):
+            let s = Float(clamp(severity, 0, 1))
+            juice.addTrauma(0.4 + 0.3 * s)
+            juice.kickDip(0.6 * s)
+            juice.punchFOV(-3)
+            fx.landPuff(0.6 + 0.4 * s)
+            fx.ring(strength: 0.5)
+        default:
+            break
+        }
+    }
+
+    private func isOnBox(sim: GameSim) -> Bool {
+        let p = sim.position
+        var best = Double.greatestFiniteMagnitude
+        var box = false
+        for r in course.rails where p.z <= r.zStart + 0.5 && p.z >= r.zEnd - 0.5 {
+            let d = abs(p.x - r.x)
+            if d < best {
+                best = d
+                box = r.isBox
+            }
+        }
+        return box
     }
 
     private func updateShadow(sim: GameSim) {
@@ -119,7 +276,8 @@ final class GameWorld {
         return h
     }
 
-    private func updateCamera(sim: GameSim, riderLocal: SIMD3<Float>, realDt: Double, flipHorizonLock: Bool) {
+    private func updateCamera(sim: GameSim, riderLocal: SIMD3<Float>, realDt: Double, flipHorizonLock: Bool,
+                              slowMoBlend: Float) {
         let dt = Float(clamp(realDt, 0, 0.1))
         let h = sim.heading
         let dirLocal = SIMD3<Float>(Float(sin(h)), 0, Float(-cos(h)))
@@ -170,18 +328,30 @@ final class GameWorld {
             camLook = targetLook
         }
 
-        // Widen the view with speed: the cheapest way to feel fast.
+        // Widen the view with speed: the cheapest way to feel fast. Event punches sit
+        // on top un-smoothed (they're already shaped), and slow-mo zooms in.
         let fovTarget = 64 + Double(min(speed, 28)) * 0.75
+        baseFov += (fovTarget - baseFov) * Double(1 - exp(-dt * 4))
+        // The sim eases slow-mo in/out; follow it quickly (it's already smooth).
+        let slowTarget = max(0, min(slowMoBlend, 1))
+        slowBlend += (slowTarget - slowBlend) * (1 - exp(-dt * 10))
+        let slowZoom = Double(slowBlend) * 9
+        let fov = clamp(baseFov + Double(juice.fovKick) - slowZoom, 45, 100)
         if let cam = cameraNode.camera {
-            cam.fieldOfView = CGFloat(Double(cam.fieldOfView) + (fovTarget - Double(cam.fieldOfView)) * Double(1 - exp(-dt * 4)))
+            cam.fieldOfView = CGFloat(fov)
         }
 
-        // Fresh orientation every frame so the roll never accumulates.
-        cameraNode.simdPosition = camPos
-        cameraNode.simdLook(at: camLook, up: up, localFront: SIMD3<Float>(0, 0, -1))
+        // Fresh orientation every frame so roll/shake never accumulate.
+        let dipOffset = up * juice.dip
+        cameraNode.simdPosition = camPos + dipOffset
+        cameraNode.simdLook(at: camLook + dipOffset * 0.6, up: up, localFront: SIMD3<Float>(0, 0, -1))
         let rollSign: Float = flipHorizonLock ? -1 : 1
-        cameraNode.simdLocalRotate(by: simd_quatf(angle: Float(rad(sim.cameraRoll)) * rollSign,
-                                                   axis: SIMD3<Float>(0, 0, 1)))
+        let dutch = slowBlend * Float(rad(5))      // slight dutch angle in slow-mo
+        let roll = Float(rad(sim.cameraRoll)) * rollSign + juice.carveRoll + dutch
+        cameraNode.simdLocalRotate(by: simd_quatf(angle: roll, axis: SIMD3<Float>(0, 0, 1)))
+        if juice.trauma > 0.001 {
+            cameraNode.simdLocalRotate(by: juice.shakeRotation)
+        }
     }
 
     // MARK: - Environment / camera setup
@@ -228,6 +398,9 @@ final class GameWorld {
         cameraNode.camera = cam
         cameraNode.name = "camera"
         scene.rootNode.addChildNode(cameraNode)
+
+        // Speed lines ride along with the camera.
+        cameraNode.addChildNode(speedLines.node)
 
         // Falling snow: emitter is moved with the camera in `sync`, particles live in world space.
         snowNode.addParticleSystem(snowSystem)

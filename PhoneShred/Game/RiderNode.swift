@@ -30,7 +30,16 @@ final class RiderNode {
     private var curFrontArm = simd_quatf(angle: Float(rad(25)), axis: SIMD3<Float>(1, 0, 0))
     private var curBackArm = simd_quatf(angle: Float(rad(-25)), axis: SIMD3<Float>(1, 0, 0))
     private var curBodyDrop: Float = 0
-    private static let smoothing: Float = 0.3
+    private var curLean: Float = 0          // degrees, visual carve lean of the whole rider
+    private var curCarve: Float = 0         // smoothed -1...1
+    private var curTweak = SIMD3<Float>(0, 0, 0)   // grab tweak (flip, yaw, roll) degrees
+    private var clock: Float = 0
+
+    // Squash & stretch spring: + = compressed (landing), - = stretched (pop).
+    private var squash: Float = 0
+    private var squashVel: Float = 0
+    private static let squashK: Float = 260
+    private static let squashC: Float = 13.5   // ~0.42 damping ratio: one punchy bounce
 
     // Palette
     private static let jacket = UIColor(red: 1.0, green: 0.45, blue: 0.2, alpha: 1)
@@ -57,7 +66,7 @@ final class RiderNode {
         buildLegs()
         buildTorso()
         torsoNode.simdPosition = SIMD3<Float>(0, Self.legHeight, 0)
-        apply(pose: RiderPose(), heading: 0)
+        apply(pose: RiderPose(), heading: 0, motion: RiderMotion(), dt: 1)
     }
 
     // MARK: - Construction
@@ -164,15 +173,82 @@ final class RiderNode {
         }
     }
 
+    // MARK: - Impulses (from feel events)
+
+    /// Landing / rail-lock thump: knees and body compress, then spring back. impact 0...1.
+    func impulseLand(_ impact: Float) {
+        let i = max(0, min(impact, 1))
+        squashVel += 2.6 + 5.0 * i
+    }
+
+    /// Ollie / rail pop: a snap extension out of a crouch. strength 0...1.
+    func impulsePop(_ strength: Float) {
+        let s = max(0, min(strength, 1))
+        squash = max(squash, 0.12)
+        squashVel = min(squashVel, -(4.5 + 4.0 * s))
+    }
+
     // MARK: - Per-frame pose
 
-    /// Called every frame (render thread). Sets root yaw and all inner nodes from the pose.
+    /// Pose only (no feel layer), assuming a 60 fps frame.
     func apply(pose: RiderPose, heading: Double) {
+        apply(pose: pose, heading: heading, motion: RiderMotion(), dt: 1.0 / 60)
+    }
+
+    /// Called every frame (render thread). Sets root yaw and all inner nodes from the pose,
+    /// layering game-feel animation (carve lean, squash, rail flailing, grab tweaks) on top.
+    func apply(pose: RiderPose, heading: Double, motion: RiderMotion, dt rawDt: Float) {
+        let dt = max(0, min(rawDt, 0.1))
+        clock += dt
         root.eulerAngles.y = Float(-heading)
 
         let xAxis = SIMD3<Float>(1, 0, 0)
         let yAxis = SIMD3<Float>(0, 1, 0)
         let zAxis = SIMD3<Float>(0, 0, 1)
+        let d2r = Float.pi / 180
+        let kPose: Float = 1 - exp(-dt * 18)     // general pose follow
+        let kFast: Float = 1 - exp(-dt * 26)     // limbs / crouch: reads instantly
+
+        // Squash spring, sub-stepped so it stays stable on slow frames.
+        var rem = dt
+        while rem > 1e-5 {
+            let h = min(rem, Float(1.0 / 120))
+            squashVel += (-Self.squashK * squash - Self.squashC * squashVel) * h
+            squash += squashVel * h
+            rem -= h
+        }
+        squash = max(-0.4, min(squash, 0.7))
+        let sq = squash
+
+        // Carve: toe side for a regular rider facing +x is a right turn (+carve).
+        curCarve += (motion.carve - curCarve) * kFast
+        let toeCarve = pose.faceLeft ? -curCarve : curCarve
+        let bal = max(-1, min(motion.balance01, 1))
+        let balStance = pose.faceLeft ? -bal : bal
+
+        // Visual lean. The sim's bodyLean already blends tilt, lateral g and sketchy
+        // wobble (and is the balance lean on rails); exaggerate it a touch on the ground
+        // and add the live edge so the rider tips the instant you tilt.
+        var leanTarget = Float(pose.bodyLean)
+        if !motion.grinding && !motion.airborne {
+            leanTarget = leanTarget * 1.2 + motion.carve * 6
+        }
+        leanTarget = max(-48, min(leanTarget, 48))
+        let kLean: Float = 1 - exp(-dt * 40)
+        curLean += (leanTarget - curLean) * kLean
+
+        // Grab tweaks: poke the board out so each grab has its own silhouette.
+        var tweakTarget = SIMD3<Float>(0, 0, 0)
+        if !pose.bailed, let grab = pose.grab {
+            switch grab {
+            case .nose: tweakTarget = SIMD3<Float>(16, 10, 0)
+            case .tail: tweakTarget = SIMD3<Float>(-16, -10, 0)
+            case .right: tweakTarget = SIMD3<Float>(0, 14, 22)
+            case .left: tweakTarget = SIMD3<Float>(0, -14, -22)
+            }
+        }
+        let kTweak: Float = 1 - exp(-dt * 16)
+        curTweak += (tweakTarget - curTweak) * kTweak
 
         // Trick orientation.
         if pose.bailed {
@@ -180,40 +256,80 @@ final class RiderNode {
             axis = simd_length(axis) > 1e-5 ? simd_normalize(axis) : xAxis
             trickNode.simdOrientation = simd_quatf(angle: Float(pose.tumbleAngle), axis: axis)
         } else {
-            let qY = simd_quatf(angle: Float(rad(pose.spin + pose.slideYaw)), axis: yAxis)
-            let qX = simd_quatf(angle: Float(rad(pose.flip)), axis: xAxis)
+            let qY = simd_quatf(angle: Float(rad(pose.spin + pose.slideYaw)) + curTweak.y * d2r, axis: yAxis)
+            let qX = simd_quatf(angle: Float(rad(pose.flip)) + curTweak.x * d2r, axis: xAxis)
             let qRoll = simd_quatf(angle: Float(rad(-pose.roll)), axis: zAxis)
-            let qLean = simd_quatf(angle: Float(rad(-pose.bodyLean)), axis: zAxis)
+            let qLean = simd_quatf(angle: -curLean * d2r + curTweak.z * d2r, axis: zAxis)
             trickNode.simdOrientation = qY * qX * qRoll * qLean
         }
 
         stanceNode.eulerAngles.y = pose.faceLeft ? .pi : 0
 
-        // Crouch (grab forces full crouch, bail sprawls halfway).
+        // Crouch (grab forces full crouch, bail sprawls halfway). The sim's crouch already
+        // includes tuck, pop anticipation and landing compression. Heel-side carves sit
+        // deeper than toe-side ones; rails keep the knees soft.
         var crouchTarget = Float(clamp(pose.crouch, 0, 1))
         if pose.grab != nil && !pose.bailed { crouchTarget = max(crouchTarget, 1) }
+        if !pose.bailed && !motion.airborne && !motion.grinding {
+            crouchTarget += abs(curCarve) * (toeCarve < 0 ? 0.3 : 0.15)
+            crouchTarget = max(crouchTarget, max(0, min(motion.anticipation, 1)) * 0.7)
+        }
+        if motion.grinding && !pose.bailed { crouchTarget = max(crouchTarget, 0.32) }
         if pose.bailed { crouchTarget = 0.5 }
-        curCrouch += (crouchTarget - curCrouch) * Self.smoothing
+        crouchTarget = min(crouchTarget, 1.1)
+        curCrouch += (crouchTarget - curCrouch) * kFast
         let dropTarget: Float = pose.bailed ? 0.12 : 0
-        curBodyDrop += (dropTarget - curBodyDrop) * Self.smoothing
+        curBodyDrop += (dropTarget - curBodyDrop) * kPose
 
-        let legScale = 1 - (1 - Self.crouchLegScale) * curCrouch
+        // Legs: squash bends the knees further, stretch straightens them past standing.
+        let effCrouch = min(curCrouch + max(0, sq) * 0.5, 1.3)
+        var legScale = 1 - (1 - Self.crouchLegScale) * effCrouch
+        if sq < 0 { legScale = min(1.06, legScale - sq * 0.3) }
         legsNode.simdScale = SIMD3<Float>(1, legScale, 1)
+
+        // Whole-body squash & stretch (volume-ish preserving), board stays rigid.
+        bodyNode.simdScale = SIMD3<Float>(1 + sq * 0.12, 1 - sq * 0.14, 1 + sq * 0.12)
         bodyNode.simdPosition = SIMD3<Float>(0, Self.boardTop - curBodyDrop, 0)
         torsoNode.simdPosition = SIMD3<Float>(0, Self.legHeight * legScale, 0)
-        let torsoRot = simd_quatf(angle: -curCrouch * 0.45, axis: zAxis)
+
+        // Torso: bend from the crouch, angulate over the toes on toe-side carves and sit
+        // back on heel-side ones, wobble on rails as balance gets dicey.
+        var bend = curCrouch * 0.45 + toeCarve * 0.3 + max(0, sq) * 0.35
+        var sway: Float = 0
+        if motion.grinding && !pose.bailed {
+            bend += balStance * 0.25
+            sway = sin(clock * 9.5) * (0.04 + abs(bal) * 0.14)
+        }
+        let torsoRot = simd_quatf(angle: sway, axis: xAxis) * simd_quatf(angle: -bend, axis: zAxis)
         torsoNode.simdOrientation = torsoRot
 
-        // Arms.
-        let lean = Float(min(abs(pose.bodyLean), 60))
-        let spread = Float(rad(25)) + Float(rad(Double(lean))) * 0.5
-        var frontTarget = simd_quatf(angle: spread, axis: xAxis)     // toward -z
-        var backTarget = simd_quatf(angle: -spread, axis: xAxis)     // toward +z
+        // Arms. Spread toward nose/tail (rotation about x), then swing toward toe/heel
+        // (rotation about z).
+        var spreadF = Float(rad(25)) + abs(curCarve) * Float(rad(20))
+        var spreadB = spreadF
+        var armZ = toeCarve * 0.5
+        if motion.grinding {
+            // Arms out for balance; they windmill harder the closer you are to stacking it.
+            let flail = sin(clock * 13) * (0.08 + pow(abs(bal), 1.5) * 0.55)
+            spreadF = Float(rad(74)) + bal * 0.45 + flail
+            spreadB = Float(rad(74)) - bal * 0.45 - flail
+            armZ = -balStance * 0.9 + sin(clock * 7.3) * abs(bal) * 0.3
+        } else if motion.airborne {
+            spreadF = Float(rad(48))
+            spreadB = Float(rad(48))
+            armZ = 0
+        }
+        // Landing thump flings the arms up a touch.
+        spreadF += max(0, sq) * 0.9
+        spreadB += max(0, sq) * 0.9
+
+        var frontTarget = simd_quatf(angle: armZ, axis: zAxis) * simd_quatf(angle: spreadF, axis: xAxis)
+        var backTarget = simd_quatf(angle: armZ, axis: zAxis) * simd_quatf(angle: -spreadB, axis: xAxis)
 
         if pose.bailed {
             // Flail: arms flung wide.
-            frontTarget = simd_quatf(angle: Float(rad(80)), axis: xAxis)
-            backTarget = simd_quatf(angle: Float(rad(-80)), axis: xAxis)
+            frontTarget = simd_quatf(angle: Float(rad(80)) + sin(clock * 17) * 0.4, axis: xAxis)
+            backTarget = simd_quatf(angle: Float(rad(-80)) + sin(clock * 15 + 1) * 0.4, axis: xAxis)
         } else if let grab = pose.grab {
             // Direction in trick frame (screen sides).
             var dx: Float = 0, dz: Float = 0
@@ -240,12 +356,35 @@ final class RiderNode {
             // Express in torso-local space (arm pivots live inside the leaning torso).
             let local = simd_normalize(torsoRot.inverse.act(target))
             let reach = simd_quatf(from: SIMD3<Float>(0, -1, 0), to: local)
-            if useFront { frontTarget = reach } else { backTarget = reach }
+            if useFront {
+                frontTarget = reach
+                // Free arm thrown up and out for style.
+                backTarget = simd_quatf(angle: Float(rad(-110)), axis: xAxis)
+            } else {
+                backTarget = reach
+                frontTarget = simd_quatf(angle: Float(rad(110)), axis: xAxis)
+            }
         }
 
-        curFrontArm = simd_slerp(curFrontArm, frontTarget, Self.smoothing)
-        curBackArm = simd_slerp(curBackArm, backTarget, Self.smoothing)
+        let armRate: Float = motion.grinding ? 22 : 18
+        let kArm: Float = 1 - exp(-dt * armRate)
+        curFrontArm = simd_slerp(curFrontArm, frontTarget, kArm)
+        curBackArm = simd_slerp(curBackArm, backTarget, kArm)
         armFrontPivot.simdOrientation = curFrontArm
         armBackPivot.simdOrientation = curBackArm
     }
+}
+
+/// Continuous feel inputs for the rider animation, layered on top of `RiderPose`.
+struct RiderMotion {
+    /// -1...1, + = carving right (toward +x). Only meaningful on the ground.
+    var carve: Float = 0
+    var speed01: Float = 0
+    var grinding = false
+    /// -1...1 of the rail stack limit.
+    var balance01: Float = 0
+    var airborne = false
+    /// 0...1 knee bend while loading a pop (floor on the crouch; the sim's pose.crouch
+    /// normally includes it already).
+    var anticipation: Float = 0
 }

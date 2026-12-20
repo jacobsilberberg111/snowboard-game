@@ -9,14 +9,17 @@ struct MenuView: View {
             NightBackdrop()
 
             VStack(spacing: 0) {
-                Spacer().frame(height: 40)
+                Spacer().frame(height: 24)
                 PixelText("PHONE\nSHRED", pixel: 9, color: Palette.gold)
                 Spacer().frame(height: 14)
                 PixelText("YOUR PHONE IS THE BOARD", pixel: 2.5, color: Palette.snow)
+                Spacer().frame(height: 8)
+                PixelText("BEST \(settings.bestScore)", pixel: 2.5, color: Palette.gold)
 
                 Spacer()
                 SpinningBoard()
-                    .frame(height: 210)
+                    .scaleEffect(0.8)
+                    .frame(height: 165)
                 Spacer()
 
                 bottomPanel
@@ -25,9 +28,9 @@ struct MenuView: View {
     }
 
     private var bottomPanel: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             PixelButton(title: "PLAY", pixel: 9) { go(.game) }
-                .frame(height: 104)
+                .frame(height: 92)
 
             HStack(spacing: 12) {
                 PixelButton(title: settings.goofy ? "GOOFY" : "REGULAR", subtitle: "STANCE", pixel: 3) {
@@ -37,17 +40,23 @@ struct MenuView: View {
             }
             .frame(height: 70)
 
-            HStack(spacing: 12) {
-                PixelButton(title: "SETTINGS", pixel: 3) { go(.settings) }
-                ZStack {
-                    SteppedRect(step: 6).fill(Palette.steelDark.opacity(0.85))
-                    VStack(spacing: 6) {
-                        PixelText("BEST", pixel: 2, color: Palette.steelLight, outline: nil)
-                        PixelText("\(settings.bestScore)", pixel: 3.5, color: Palette.gold, outline: nil)
-                    }
-                }
+            if !settings.seenTrickLab {
+                PixelText("NEW? TRY TRICK LAB FIRST", pixel: 2, color: Palette.gold)
             }
-            .frame(height: 56)
+
+            HStack(spacing: 12) {
+                PixelButton(
+                    title: "TRICK LAB",
+                    subtitle: settings.seenTrickLab ? "PRACTICE" : "START HERE",
+                    pixel: 3,
+                    tint: settings.seenTrickLab ? Palette.steel : Palette.hot.opacity(0.7)
+                ) {
+                    settings.seenTrickLab = true
+                    go(.trickLab)
+                }
+                PixelButton(title: "SETTINGS", pixel: 3) { go(.settings) }
+            }
+            .frame(height: 70)
         }
         .padding(.horizontal, 22)
         .padding(.top, 22)

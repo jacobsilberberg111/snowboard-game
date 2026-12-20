@@ -19,6 +19,19 @@ struct TossTrick: Equatable {
     var residual: Double
     /// True when the spin was an odd multiple of 180 (you land the other way round).
     var switchesStance: Bool
+    /// Caught within a hair of a clean multiple (bonus points + `.perfectLanding`).
+    var perfect = false
+    /// The worst axis came up short of the target rotation (vs. over-rotated).
+    var underRotated = false
+}
+
+/// What kind of trick an award was, for combo naming and variety.
+enum TrickCategory: Equatable {
+    case air        // straight air / plain ollie-off
+    case spin       // flat rotation only
+    case invert     // flips, rolls, corks
+    case grab
+    case grind
 }
 
 enum GrabZone: Equatable {
@@ -30,9 +43,18 @@ enum SlideKind: Equatable {
 }
 
 enum TrickBook {
-    // Landing tolerances (degrees away from a clean multiple).
-    static let cleanTolerance = 45.0
-    static let sketchyTolerance = 75.0
+    // Landing tolerances (degrees away from a clean multiple). Spins are graded
+    // against multiples of 180 (max error 90), flips/rolls against 360 (max
+    // error 180), so the flip axis gets wider windows. Deliberately generous:
+    // being a bit short is "sketchy", not a slam.
+    static let perfectTolerance = 15.0
+    static let cleanTolerance = 40.0
+    static let sketchyTolerance = 70.0
+    static let perfectFlipTolerance = 20.0
+    static let cleanFlipTolerance = 45.0
+    static let sketchyFlipTolerance = 85.0
+    /// Score multiplier for a perfect catch.
+    static let perfectBonus = 1.25
 
     /// Classifies a caught toss.
     ///
@@ -47,14 +69,27 @@ enum TrickBook {
         let flipRounded = (r.x / 360).rounded() * 360
         let rollRounded = (r.y / 360).rounded() * 360
 
-        let residual = max(abs(r.z - spinRounded), abs(r.x - flipRounded), abs(r.y - rollRounded))
-        let quality: LandingQuality
-        if residual <= cleanTolerance {
-            quality = .clean
-        } else if residual <= sketchyTolerance {
-            quality = .sketchy
+        let spinRes = abs(r.z - spinRounded)
+        let flipRes = abs(r.x - flipRounded)
+        let rollRes = abs(r.y - rollRounded)
+        let residual = max(spinRes, flipRes, rollRes)
+        let invRes = max(flipRes, rollRes)
+        // Normalised error per axis: 1 = edge of the clean window, 2 = edge of sketchy.
+        func grade(_ e: Double, _ clean: Double, _ sketchy: Double) -> Double {
+            e <= clean ? e / clean : 1 + (e - clean) / (sketchy - clean)
+        }
+        let spinGrade = grade(spinRes, cleanTolerance, sketchyTolerance)
+        let invGrade = grade(invRes, cleanFlipTolerance, sketchyFlipTolerance)
+        let worst = max(spinGrade, invGrade)
+        let quality: LandingQuality = worst <= 1 ? .clean : (worst <= 2 ? .sketchy : .bail)
+        let perfect = quality == .clean && spinRes <= perfectTolerance && invRes <= perfectFlipTolerance
+        let underRotated: Bool
+        if spinGrade >= invGrade {
+            underRotated = abs(r.z) < abs(spinRounded)
+        } else if flipRes >= rollRes {
+            underRotated = abs(r.x) < abs(flipRounded)
         } else {
-            quality = .bail
+            underRotated = abs(r.y) < abs(rollRounded)
         }
 
         let spinDeg = Int(abs(spinRounded))
@@ -107,6 +142,7 @@ enum TrickBook {
         if ridingSwitch { points *= 1.25 }
         if points == 0 { points = 50 }
         if quality == .sketchy { points *= 0.5 }
+        if perfect { points *= perfectBonus }
         if quality == .bail { points = 0 }
 
         return TossTrick(
@@ -117,8 +153,17 @@ enum TrickBook {
             flip: flipRounded,
             roll: rollRounded,
             residual: residual,
-            switchesStance: (spinDeg / 180) % 2 == 1
+            switchesStance: (spinDeg / 180) % 2 == 1,
+            perfect: perfect,
+            underRotated: underRotated
         )
+    }
+
+    /// Category of a classified toss (for combos).
+    static func category(of t: TossTrick) -> TrickCategory {
+        if t.flip != 0 || t.roll != 0 { return .invert }
+        if t.spin != 0 { return .spin }
+        return .air
     }
 
     /// Grab name for the zone you held. Toe edge is on the side you face.
@@ -147,6 +192,58 @@ enum TrickBook {
             return (kind, a < 55)
         }
         return nil
+    }
+
+    /// Slide type plus "spin-on" (e.g. a 180 or 270 onto the rail), from the
+    /// yaw rotated since the pop. Under 135° this is exactly `slide(forYaw:)`.
+    /// Above, whole half-turns are peeled off: each odd one flips your stance
+    /// (you're riding the rail switch) and the remainder picks the slide.
+    static func slideSpinOn(yaw: Double, goofy: Bool, final: Bool)
+        -> (kind: SlideKind, sketchy: Bool, spinOn: Int, switches: Bool)? {
+        let a = abs(yaw)
+        if a < 135 {
+            guard let s = slide(forYaw: yaw, goofy: goofy, final: final) else { return nil }
+            return (s.0, s.sketchy, 0, false)
+        }
+        let sign: Double = yaw < 0 ? -1 : 1
+        let halfTurns = floor((a + 45) / 180)
+        let rest = yaw - sign * halfTurns * 180
+        let switches = Int(halfTurns) % 2 == 1
+        let effGoofy = goofy != switches
+        guard let s = slide(forYaw: rest, goofy: effGoofy, final: final) else { return nil }
+        let total = Int((a / 90).rounded()) * 90
+        return (s.0, s.sketchy, max(180, total), switches)
+    }
+
+    static func spinOnName(_ degrees: Int, slide: String) -> String {
+        degrees >= 180 ? "\(degrees) To \(slide)" : slide
+    }
+
+    static func spinOnBonus(_ degrees: Int) -> Int {
+        degrees >= 180 ? degrees * 2 / 3 : 0
+    }
+
+    /// Repeat penalty: the same trick again soon is worth less (Tony Hawk style).
+    static func varietyFactor(repeats: Int) -> Double {
+        max(0.4, pow(0.7, Double(repeats)))
+    }
+
+    /// Best named combo a chain of tricks qualifies for, with its bonus.
+    /// GameSim awards each name at most once per chain.
+    static func comboName(_ chain: [TrickCategory]) -> (name: String, bonus: Int)? {
+        let n = chain.count
+        guard n >= 2 else { return nil }
+        let grinds = chain.filter { $0 == .grind }.count
+        let has: (TrickCategory) -> Bool = { c in chain.contains(c) }
+        if n >= 5 { return ("Park Legend", 1500) }
+        if n >= 4 && grinds >= 1 && (has(.spin) || has(.invert)) { return ("Full Send", 900) }
+        if grinds >= 1 && has(.invert) { return ("Steel & Sky", 600) }
+        if n >= 3 { return ("Hat Trick", 400) }
+        if grinds >= 2 { return ("Rail Chain", 300) }
+        if grinds >= 1 && has(.spin) { return ("Spin Cycle", 300) }
+        if has(.grab) && (has(.spin) || has(.invert)) { return ("Style Points", 250) }
+        if grinds >= 1 { return ("Link Up", 150) }
+        return ("Double Up", 100)
     }
 
     static func slideName(_ kind: SlideKind, onBox: Bool) -> String {

@@ -16,7 +16,7 @@ struct PhoneShredApp: App {
 }
 
 enum Screen {
-    case menu, howTo, settings, game
+    case menu, howTo, settings, game, trickLab
 }
 
 struct RootView: View {
@@ -30,9 +30,11 @@ struct RootView: View {
             case .menu:
                 MenuView(go: { screen = $0 })
             case .howTo:
-                HowToView(back: { screen = .menu })
+                HowToView(back: { screen = .menu }, openLab: { settings.seenTrickLab = true; screen = .trickLab })
             case .settings:
                 SettingsView(back: { screen = .menu })
+            case .trickLab:
+                TrickLabView(back: { screen = .menu })
             case .game:
                 GameView(settings: settings, exit: { screen = .menu })
             }

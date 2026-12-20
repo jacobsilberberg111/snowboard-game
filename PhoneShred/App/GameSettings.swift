@@ -52,6 +52,8 @@ final class GameSettings: ObservableObject {
     @Published var bestScore: Int { didSet { defaults.set(bestScore, forKey: "bestScore") } }
     @Published var haptics: Bool { didSet { defaults.set(haptics, forKey: "haptics") } }
     @Published var sound: Bool { didSet { defaults.set(sound, forKey: "sound") } }
+    /// Set once the player has opened the Trick Lab (hides the "try it" hint on the menu).
+    @Published var seenTrickLab: Bool { didSet { defaults.set(seenTrickLab, forKey: "seenTrickLab") } }
 
     init() {
         goofy = defaults.bool(forKey: "goofy")
@@ -62,6 +64,7 @@ final class GameSettings: ObservableObject {
         bestScore = defaults.integer(forKey: "bestScore")
         haptics = defaults.object(forKey: "haptics") as? Bool ?? true
         sound = defaults.object(forKey: "sound") as? Bool ?? true
+        seenTrickLab = defaults.bool(forKey: "seenTrickLab")
     }
 
     var simSettings: SimSettings {
