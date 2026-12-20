@@ -7,13 +7,35 @@ final class MotionInput {
     static let shared = MotionInput()
 
     struct Frame {
+        /// Steering gravity (unit, device axes): CoreMotion gravity, 1€-filtered
+        /// and predicted ~30 ms ahead with the gyro. Drop-in for the old raw value.
         var gravity: Vec3
         var yawSinceLift: Double
         var inFreefall: Bool
         var events: [GestureEvent]
+        /// 0...1 ollie power. Estimated on the rising edge when `.lift` fires and
+        /// refined upward for ~0.12 s after, so it can be re-read on later frames.
         var liftStrength: Double
+        /// Live rotation of the current toss (deg, snapped like the catch result).
         var tossLive: TossRotation?
+        /// Raw device rotation rate, rad/s.
         var rotationRate: Vec3
+
+        // Added by the input pass
+        /// Gravity exactly as CoreMotion delivered it.
+        var rawGravity: Vec3 = Vec3(0, -0.7071, -0.7071)
+        /// Side tilt vs the auto-recentred neutral, deg (+ = right edge dipped,
+        /// same sign as TiltFrame.roll; GameSim negates it for steering).
+        var tiltRoll: Double = 0
+        /// Forward/back tilt vs neutral, deg (- = top of phone tipped away).
+        var tiltPitch: Double = 0
+        /// Gyro-derived tilt rates, deg/s (same signs as tiltRoll / tiltPitch).
+        var tiltRollRate: Double = 0
+        var tiltPitchRate: Double = 0
+        /// Live rotation rate along the current toss axis, deg/s (0 if none).
+        var tossRate: Double = 0
+        /// Telemetry of the most recent finished toss.
+        var lastToss: TossTelemetry?
     }
 
     private let manager = CMMotionManager()
@@ -54,7 +76,7 @@ final class MotionInput {
     func read() -> Frame {
         lock.lock()
         defer { lock.unlock() }
-        return Frame(
+        var f = Frame(
             gravity: detector.gravity,
             yawSinceLift: detector.yawSinceLift,
             inFreefall: detector.inFreefall,
@@ -63,6 +85,22 @@ final class MotionInput {
             tossLive: detector.tossLive,
             rotationRate: detector.rotationRate
         )
+        f.rawGravity = detector.rawGravity
+        f.tiltRoll = detector.tiltRoll
+        f.tiltPitch = detector.tiltPitch
+        f.tiltRollRate = detector.tiltRollRate
+        f.tiltPitchRate = detector.tiltPitchRate
+        f.tossRate = detector.tossRate
+        f.lastToss = detector.lastToss
+        return f
+    }
+
+    /// Makes the way the phone is held right now the neutral for tiltRoll/tiltPitch.
+    /// Call when the run starts and when the player hits recenter.
+    func recalibrate() {
+        lock.lock()
+        detector.calibrate()
+        lock.unlock()
     }
 
     // MARK: Debug controls (Simulator)

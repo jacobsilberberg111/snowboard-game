@@ -192,6 +192,10 @@ final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate
             input.tossLive = motion.tossLive
             input.rotationRate = motion.rotationRate
             events = sim.step(realDt: dt, input: input)
+            // Keep the detector's own tilt neutral in step with the sim's calibration.
+            if recenter || events.contains(.go) {
+                MotionInput.shared.recalibrate()
+            }
         }
 
         world.sync(sim: sim, realDt: paused ? 0 : dt, flipHorizonLock: flipHorizonLock)
