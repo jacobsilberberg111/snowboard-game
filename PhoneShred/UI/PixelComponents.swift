@@ -171,9 +171,9 @@ struct PixelSnowfall: View {
             Canvas { ctx, size in
                 let t = timeline.date.timeIntervalSinceReferenceDate
                 for f in flakes {
-                    let y = (f.phase + t * f.speed).truncatingRemainder(dividingBy: 1) * size.height
-                    let x = (f.x + sin(t * 0.6 + f.phase * 10) * 0.01) * size.width
-                    let s = f.size
+                    let y = CGFloat((f.phase + t * f.speed).truncatingRemainder(dividingBy: 1)) * size.height
+                    let x = CGFloat(f.x + sin(t * 0.6 + f.phase * 10) * 0.01) * size.width
+                    let s = CGFloat(f.size)
                     let r = CGRect(x: (x / 3).rounded() * 3, y: (y / 3).rounded() * 3, width: s, height: s)
                     ctx.fill(Path(r), with: .color(.white.opacity(0.85)))
                 }
