@@ -21,6 +21,9 @@ struct HUDSnapshot: Equatable {
     var timeScale = 1.0
     /// Render clock, used for pulsing text.
     var time = 0.0
+    /// Feel events since the previous published snapshot (GameController accumulates them).
+    var events: [FeelEvent] = []
+    var feel = FeelState()
 }
 
 /// Main-thread model the SwiftUI HUD observes.
@@ -66,6 +69,7 @@ extension HUDSnapshot {
         s.effectiveGoofy = sim.effectiveGoofy
         s.timeScale = sim.timeScale
         s.time = time
+        s.feel = sim.feelState
         return s
     }
 }
