@@ -207,7 +207,7 @@ final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate
         lastPopupIDs = ids
 
         let shouldBuild = forcePublish || popupsChanged || !haptics.isEmpty
-            || finishedScore != nil || frameCount % 2 == 0
+            || finishedScore != nil || frameCount % 3 == 0
         guard shouldBuild else { return }
 
         let snap = makeSnapshot(time: time)

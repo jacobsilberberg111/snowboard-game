@@ -21,6 +21,8 @@ final class GameWorld {
 
     // Smoothed camera state (world space).
     private var camPos = SIMD3<Float>(0, 0, 0)
+    private var camDir = SIMD3<Float>(0, 0, -1)
+    private var swingBlend: Float = 0
     private var camLook = SIMD3<Float>(0, 0, -1)
     private var hasCameraState = false
 
@@ -126,30 +128,52 @@ final class GameWorld {
         let dirWorld = simd_normalize(worldRoot.simdConvertVector(dirLocal, to: nil))
         let up = SIMD3<Float>(0, 1, 0)
 
-        var targetPos = riderWorld - dirWorld * 5.2 + up * 2.4
-        var targetLook = riderWorld + dirWorld * 3 + up * 0.6
-        var rate: Float = 6
+        // Only the camera's DIRECTION is smoothed; its position stays locked to the
+        // rider. Smoothing position made the camera trail metres behind at speed,
+        // which felt laggy and mushy.
+        if !hasCameraState || simd_distance(camPos, riderWorld) > 30 {
+            camDir = dirWorld
+        } else {
+            let dirRate: Float = sim.state == .bailed ? 2 : 9
+            camDir = simd_normalize(camDir + (dirWorld - camDir) * (1 - exp(-dt * dirRate)))
+        }
+
+        // Low, close chase cam; it pulls back a little as you go faster.
+        let speed = Float(sim.speed)
+        let back = 3.9 + min(speed, 28) * 0.04
+        var targetPos = riderWorld - camDir * back + up * 1.55
+        var targetLook = riderWorld + camDir * 4 + up * 0.5
 
         if sim.timeScale < 0.6 {
-            // Slow-mo trick moment: swing out to a dramatic three-quarter side angle.
-            let side = simd_normalize(simd_cross(dirWorld, up))
-            targetPos = riderWorld - dirWorld * 2.2 + side * 3.5 + up * 1.3
-            targetLook = riderWorld + dirWorld * 0.8 + up * 0.3
-            rate = 3.5
-        }
-        if sim.state == .bailed {
-            rate = 2.5
+            // Slow-mo trick moment: swing out to a three-quarter side angle.
+            let side = simd_normalize(simd_cross(camDir, up))
+            targetPos = riderWorld - camDir * 2.2 + side * 3.5 + up * 1.3
+            targetLook = riderWorld + camDir * 0.8 + up * 0.3
         }
 
-        // Snap on the first frame and after teleports (respawn / restart).
         if !hasCameraState || simd_distance(camPos, targetPos) > 30 {
             camPos = targetPos
             camLook = targetLook
             hasCameraState = true
-        } else {
-            let k = 1 - exp(-dt * rate)
+        } else if sim.timeScale < 0.6 || swingBlend > 0.01 {
+            // Ease in/out of the slow-mo side angle only.
+            swingBlend = sim.timeScale < 0.6 ? 1 : swingBlend * exp(-dt * 6)
+            let k = 1 - exp(-dt * 5)
             camPos += (targetPos - camPos) * k
             camLook += (targetLook - camLook) * k
+            if sim.timeScale >= 0.6 {
+                camPos = camPos + (targetPos - camPos) * (1 - swingBlend)
+                camLook = camLook + (targetLook - camLook) * (1 - swingBlend)
+            }
+        } else {
+            camPos = targetPos
+            camLook = targetLook
+        }
+
+        // Widen the view with speed: the cheapest way to feel fast.
+        let fovTarget = 64 + Double(min(speed, 28)) * 0.75
+        if let cam = cameraNode.camera {
+            cam.fieldOfView = CGFloat(Double(cam.fieldOfView) + (fovTarget - Double(cam.fieldOfView)) * Double(1 - exp(-dt * 4)))
         }
 
         // Fresh orientation every frame so the roll never accumulates.

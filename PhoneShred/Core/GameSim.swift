@@ -60,6 +60,8 @@ enum TrickPhase: Equatable {
 
 final class GameSim {
     static let gravityAccel = 9.81
+    /// Games feel floaty with real gravity in the air; this makes airs snappier.
+    static let airGravityScale = 1.4
 
     let course: Course
     var settings: SimSettings
@@ -222,7 +224,7 @@ final class GameSim {
         } else {
             steerFrame = TiltFrame(gravity: input.gravity)
             state = .riding
-            speed = 10
+            speed = 13
             hint = nil
             addPopup("SEND IT", "", .info)
             haptics.append(.medium)
@@ -240,9 +242,11 @@ final class GameSim {
         // Tested on device: positive roll needs to steer left.
         var roll = -steerFrame.roll(input.gravity)
         if settings.invertSteer { roll = -roll }
-        let deadzone = 2.5
+        let deadzone = 1.5
         let rollLive = abs(roll) < deadzone ? 0 : roll - deadzone * (roll > 0 ? 1 : -1)
-        steer = clamp(rollLive / 22 * settings.sensitivity, -1, 1)
+        let raw = clamp(rollLive / 20 * settings.sensitivity, -1, 1)
+        // Gentle curve: fine control near centre, full carve at the edges.
+        steer = (raw < 0 ? -1 : 1) * pow(abs(raw), 1.3)
         let pitch = steerFrame.pitch(input.gravity)
         lean = clamp(-pitch / 18, -1, 1)
         if abs(lean) < 0.12 { lean = 0 }
@@ -269,7 +273,7 @@ final class GameSim {
             switch e {
             case .lift:
                 if onKickerBefore == nil {
-                    ollie(vy: 4.3)
+                    ollie(vy: 5.1)
                     return
                 }
             case .tossStart:
@@ -280,14 +284,18 @@ final class GameSim {
 
         // Ground physics.
         let gs = Self.gravityAccel * sin(course.slopeAngle)
-        heading += steer * 2.0 * dt * (0.35 + 0.65 * min(speed / 8, 1))
+        // Direct steering: tilt picks which way the board points (level = straight
+        // downhill), instead of how fast it turns. Much easier to control.
+        let maxCarve = 1.05   // radians (~60°) at full tilt
+        let response = 6.0 * (0.5 + 0.5 * min(speed / 10, 1))
+        heading = approach(heading, steer * maxCarve, rate: response, dt: dt)
         heading = clamp(heading, -1.25, 1.25)
         let downhill = cos(heading)
-        let friction = 0.2 + abs(steer) * 0.7 + max(0, -lean) * 5
-        let drag = lean > 0 ? lerp(0.0055, 0.0032, lean) : 0.0055
+        let friction = 0.15 + abs(steer) * 0.3 + max(0, -lean) * 5
+        let drag = lean > 0 ? lerp(0.0042, 0.0025, lean) : 0.0042
         speed += (gs * downhill - friction - drag * speed * speed) * dt
-        speed = clamp(speed, 0, 28)
-        if downhill > 0.5 && speed < 6 { speed = min(6, speed + 4 * dt) }
+        speed = clamp(speed, 0, 30)
+        if downhill > 0.5 && speed < 9 { speed = min(9, speed + 6 * dt) }
 
         position.x += sin(heading) * speed * dt
         position.z -= cos(heading) * speed * dt
@@ -367,7 +375,7 @@ final class GameSim {
     }
 
     private func launch(from k: Kicker, input: SimInput) {
-        let vy = speed * k.rampSlope * 1.05
+        let vy = speed * k.rampSlope * 1.2
         velocity = Vec3(sin(heading) * speed, vy, -cos(heading) * speed)
         position.y = k.height
         state = .air
@@ -448,7 +456,7 @@ final class GameSim {
         }
 
         // Ballistic motion in the slope frame.
-        let g = Self.gravityAccel
+        let g = Self.gravityAccel * Self.airGravityScale
         velocity.y -= g * cos(course.slopeAngle) * dt
         velocity.z -= g * sin(course.slopeAngle) * dt
         position += velocity * dt
@@ -492,7 +500,7 @@ final class GameSim {
 
     /// Seconds until we hit the (flat) landing, in sim time.
     private func remainingAirTime() -> Double {
-        let a = Self.gravityAccel * cos(course.slopeAngle)
+        let a = Self.gravityAccel * Self.airGravityScale * cos(course.slopeAngle)
         let vy = velocity.y
         let y = max(0, position.y)
         return (vy + sqrt(vy * vy + 2 * a * y)) / a
@@ -501,7 +509,7 @@ final class GameSim {
     private func land(input: SimInput) {
         let horizontal = sqrt(velocity.x * velocity.x + velocity.z * velocity.z)
         heading = clamp(atan2(velocity.x, -velocity.z), -1.25, 1.25)
-        speed = horizontal * 0.92
+        speed = horizontal * 0.97
 
         if case .playing(let trick, _, _, _) = trickPhase {
             if trick.quality == .bail {
@@ -616,7 +624,7 @@ final class GameSim {
                   TrickBook.slidePoints(kind: kind, time: grind.time, sketchy: grind.sketchy),
                   sketchy: grind.sketchy)
             balance = 0
-            velocity = Vec3(0, popped ? 3.6 : 1.2, -speed)
+            velocity = Vec3(0, popped ? 4.3 : 1.4, -speed)
             state = .air
             airKind = .ollie
             trickPhase = .none
@@ -667,7 +675,7 @@ final class GameSim {
         if bailTimer <= 0 {
             position = Vec3(0, 0, respawnZ)
             heading = 0
-            speed = 10
+            speed = 13
             velocity = .zero
             ridingSwitch = false
             pose = RiderPose()

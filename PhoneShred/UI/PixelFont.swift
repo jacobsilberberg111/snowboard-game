@@ -85,7 +85,8 @@ enum PixelFont {
 }
 
 /// Text drawn with the bitmap font, crisp at any size, with a chunky outline.
-struct PixelText: View {
+/// Equatable so SwiftUI skips redrawing text that didn't change.
+struct PixelText: View, Equatable {
     let text: String
     var pixel: CGFloat = 3
     var color: Color = .white
