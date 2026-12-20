@@ -51,6 +51,7 @@ final class GameSettings: ObservableObject {
     @Published var pixelSize: PixelSize { didSet { defaults.set(pixelSize.rawValue, forKey: "pixelSize") } }
     @Published var bestScore: Int { didSet { defaults.set(bestScore, forKey: "bestScore") } }
     @Published var haptics: Bool { didSet { defaults.set(haptics, forKey: "haptics") } }
+    @Published var sound: Bool { didSet { defaults.set(sound, forKey: "sound") } }
 
     init() {
         goofy = defaults.bool(forKey: "goofy")
@@ -60,6 +61,7 @@ final class GameSettings: ObservableObject {
         pixelSize = PixelSize(rawValue: defaults.object(forKey: "pixelSize") as? Int ?? 1) ?? .classic
         bestScore = defaults.integer(forKey: "bestScore")
         haptics = defaults.object(forKey: "haptics") as? Bool ?? true
+        sound = defaults.object(forKey: "sound") as? Bool ?? true
     }
 
     var simSettings: SimSettings {

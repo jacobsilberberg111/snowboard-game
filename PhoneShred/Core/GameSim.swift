@@ -9,6 +9,12 @@ struct SimInput {
     var events: [GestureEvent] = []
     var grabZone: GrabZone?
     var recenter = false
+    /// 0...1, how hard the phone was flicked up for the latest lift (ollie power).
+    var liftStrength: Double = 1
+    /// Live rotation accumulated since the toss started (nil when not tossing).
+    var tossLive: TossRotation?
+    /// Device rotation rate, rad/s (x, y, z in device axes).
+    var rotationRate = Vec3.zero
 }
 
 struct SimSettings {
@@ -26,8 +32,6 @@ struct Popup: Identifiable, Equatable {
     var style: PopupStyle
     var age: Double = 0
 }
-
-enum SimHaptic { case light, medium, heavy, success }
 
 /// How the rider model should be posed this frame (degrees unless noted).
 struct RiderPose {
@@ -114,7 +118,7 @@ final class GameSim {
     private var clock = 0.0
     private var lastLandClock = -100.0
     private var nextPopupID = 0
-    private var haptics: [SimHaptic] = []
+    private(set) var frameEvents: [FeelEvent] = []
     private var earlyToss = false
     private var airTimeSinceCatch = 0.0
     private var airRemainingAtCatch = 1.0
@@ -172,8 +176,8 @@ final class GameSim {
 
     /// Advances the game. `realDt` is wall-clock seconds since the last frame.
     @discardableResult
-    func step(realDt: Double, input: SimInput) -> [SimHaptic] {
-        haptics.removeAll()
+    func step(realDt: Double, input: SimInput) -> [FeelEvent] {
+        frameEvents.removeAll()
         let realDt = clamp(realDt, 0, 1.0 / 20)
         clock += realDt
         lastGravity = input.gravity
@@ -210,7 +214,7 @@ final class GameSim {
         cameraRoll = approach(cameraRoll, rollTarget, rate: 10, dt: realDt)
 
         pose.faceLeft = effectiveGoofy
-        return haptics
+        return frameEvents
     }
 
     // MARK: Countdown
@@ -227,7 +231,7 @@ final class GameSim {
             speed = 13
             hint = nil
             addPopup("SEND IT", "", .info)
-            haptics.append(.medium)
+            emit(.go)
         }
     }
 
@@ -331,7 +335,7 @@ final class GameSim {
             state = .finished
             hint = nil
             addPopup("FINISH", "\(score) PTS", .info)
-            haptics.append(.success)
+            emit(.finish(score: score))
             return
         }
 
@@ -371,7 +375,7 @@ final class GameSim {
         trickPhase = .none
         resetAirTracking()
         pose.crouch = 0.4
-        haptics.append(.light)
+        emit(.ollie(strength: 1))
     }
 
     private func launch(from k: Kicker, input: SimInput) {
@@ -387,7 +391,7 @@ final class GameSim {
             trickPhase = .window(remaining: 1.0)
         }
         earlyToss = false
-        haptics.append(.medium)
+        emit(.kickerLaunch(speed: speed))
     }
 
     // MARK: Air
@@ -413,7 +417,7 @@ final class GameSim {
                         trickPhase = .playing(trick, rawSpin: rot.z, rawFlip: rot.x, rawRoll: rot.y)
                         airTimeSinceCatch = 0
                         airRemainingAtCatch = max(0.35, remainingAirTime())
-                        haptics.append(.light)
+                        emit(.tossCatch(quality: trick.quality))
                     } else if e == .tossCancel {
                         trickPhase = .straight
                     }
@@ -441,7 +445,7 @@ final class GameSim {
             if let zone = input.grabZone, zone == grabActive || grabActive == nil {
                 grabHold += realDt
                 if grabHold >= 0.12 {
-                    if grabActive == nil { haptics.append(.light) }
+                    if grabActive == nil { emit(.grabStart(zone)) }
                     grabActive = zone
                     grabTime += dt
                     hint = TrickBook.grabName(zone, goofy: effectiveGoofy).uppercased()
@@ -538,7 +542,7 @@ final class GameSim {
         pose.grab = nil
         trickPhase = .none
         state = .riding
-        haptics.append(.medium)
+        emit(.land(quality: .clean, impact: 0.5))
     }
 
     // MARK: Rails
@@ -561,7 +565,7 @@ final class GameSim {
         } else {
             grind.lockTimer = 0.25
         }
-        haptics.append(.medium)
+        emit(.railLock(grind.kind ?? .fiftyFifty, onBox: r.isBox))
     }
 
     private func updateGrind(_ dt: Double, _ realDt: Double, _ input: SimInput) {
@@ -650,7 +654,7 @@ final class GameSim {
         pose.tumbleAxis = ax
         pose.tumbleAngle = 0
         addPopup("STACKED IT", reason.uppercased(), .bail)
-        haptics.append(.heavy)
+        emit(.bail(severity: 1))
 
         let uphillFeatures = course.featureStarts.filter { $0 > position.z }
         if let nearest = uphillFeatures.min() {
@@ -712,7 +716,25 @@ final class GameSim {
         }
         let sub = "+\(total)" + (combo > 1 ? "  X\(combo)" : "")
         addPopup(sketchy ? "SKETCHY " + name.uppercased() : name.uppercased(), sub, sketchy ? .sketchy : .trick)
-        haptics.append(.success)
+        emit(.trickAwarded(name: name, points: total, combo: combo, quality: sketchy ? .sketchy : .clean))
+    }
+
+    private func emit(_ e: FeelEvent) { frameEvents.append(e) }
+
+    /// Continuous feel values for haptics / audio / visuals, sampled every frame.
+    var feelState: FeelState {
+        var f = FeelState()
+        f.speed = speed
+        f.speed01 = clamp(speed / 30, 0, 1)
+        f.carve = clamp(steer, -1, 1)
+        f.onGround = state == .riding
+        f.airborne = state == .air
+        f.grinding = state == .grind
+        f.balance01 = clamp(balance / 25, -1, 1)
+        if case .window = trickPhase { f.slowMo = true }
+        if case .tossing = trickPhase { f.tossing = true }
+        f.timeScale = timeScale
+        return f
     }
 
     private func addPopup(_ title: String, _ subtitle: String, _ style: PopupStyle) {

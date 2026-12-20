@@ -2,50 +2,6 @@ import SceneKit
 import SwiftUI
 import UIKit
 
-/// Everything the HUD needs for one frame. Built on the render thread,
-/// handed to the main thread as an immutable value.
-struct HUDSnapshot: Equatable {
-    var score = 0
-    var combo = 1
-    var comboFraction = 0.0
-    var popups: [Popup] = []
-    var hint: String?
-    var state: RiderState = .countdown
-    var countdown = 3.5
-    var balance = 0.0
-    var isGrinding = false
-    var grabsAllowed = false
-    var speedKmh = 0
-    var tricksLanded = 0
-    var bestTrickName: String?
-    var bestTrickPoints = 0
-    var effectiveGoofy = false
-    var timeScale = 1.0
-    /// Render clock, used for pulsing text.
-    var time = 0.0
-}
-
-/// Main-thread model the SwiftUI HUD observes.
-final class HUDModel: ObservableObject {
-    @Published private(set) var snapshot = HUDSnapshot()
-    @Published private(set) var paused = false
-    @Published private(set) var best = 0
-    @Published private(set) var newBest = false
-
-    func apply(_ s: HUDSnapshot) {
-        if s != snapshot { snapshot = s }
-    }
-
-    func setPaused(_ p: Bool) {
-        if p != paused { paused = p }
-    }
-
-    func setBest(_ value: Int, newBest isNew: Bool) {
-        best = value
-        newBest = isNew
-    }
-}
-
 /// Owns the simulation and the 3D world. The sim is only ever touched on the
 /// SceneKit render thread; the UI talks to it through lock-guarded requests.
 final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate {
@@ -181,7 +137,7 @@ final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate
             forcePublish = true
         }
 
-        var haptics: [SimHaptic] = []
+        var events: [FeelEvent] = []
         if !paused {
             var input = SimInput()
             input.gravity = motion.gravity
@@ -190,7 +146,10 @@ final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate
             input.events = motion.events
             input.grabZone = zone
             input.recenter = recenter
-            haptics = sim.step(realDt: dt, input: input)
+            input.liftStrength = motion.liftStrength
+            input.tossLive = motion.tossLive
+            input.rotationRate = motion.rotationRate
+            events = sim.step(realDt: dt, input: input)
         }
 
         world.sync(sim: sim, realDt: paused ? 0 : dt, flipHorizonLock: flipHorizonLock)
@@ -206,12 +165,12 @@ final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate
         let popupsChanged = ids != lastPopupIDs
         lastPopupIDs = ids
 
-        let shouldBuild = forcePublish || popupsChanged || !haptics.isEmpty
+        let shouldBuild = forcePublish || popupsChanged || !events.isEmpty
             || finishedScore != nil || frameCount % 3 == 0
         guard shouldBuild else { return }
 
-        let snap = makeSnapshot(time: time)
-        let toPlay: [SimHaptic] = hapticsEnabled ? haptics : []
+        let snap = HUDSnapshot.make(from: sim, time: time)
+        let toPlay: [FeelEvent] = hapticsEnabled ? events : []
         if !forcePublish, finishedScore == nil, toPlay.isEmpty, lastPublished == snap {
             return
         }
@@ -232,42 +191,21 @@ final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate
         }
     }
 
-    private func makeSnapshot(time: TimeInterval) -> HUDSnapshot {
-        var s = HUDSnapshot()
-        s.score = sim.score
-        s.combo = sim.combo
-        s.comboFraction = max(0, min(1, sim.comboTimer / GameSim.comboWindow))
-        s.popups = sim.popups
-        s.hint = sim.hint
-        s.state = sim.state
-        s.countdown = sim.countdown
-        s.balance = sim.balance
-        s.isGrinding = sim.isGrinding
-        s.grabsAllowed = sim.grabsAllowed
-        s.speedKmh = sim.speedKmh
-        s.tricksLanded = sim.tricksLanded
-        if let best = sim.bestTrick {
-            s.bestTrickName = best.name
-            s.bestTrickPoints = best.points
-        }
-        s.effectiveGoofy = sim.effectiveGoofy
-        s.timeScale = sim.timeScale
-        s.time = time
-        return s
-    }
-
     // MARK: Haptics (main thread)
 
-    private static func play(_ h: SimHaptic) {
-        switch h {
-        case .light:
+    /// Placeholder mapping; replaced by the feedback engine.
+    private static func play(_ e: FeelEvent) {
+        switch e {
+        case .ollie, .tossCatch, .grabStart:
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        case .medium:
+        case .go, .kickerLaunch, .land, .railLock:
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        case .heavy:
+        case .bail:
             UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
-        case .success:
+        case .finish, .trickAwarded:
             UINotificationFeedbackGenerator().notificationOccurred(.success)
+        default:
+            break
         }
     }
 }

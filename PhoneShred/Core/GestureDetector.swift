@@ -54,6 +54,12 @@ final class GestureDetector {
     private(set) var inFreefall = false
     /// Degrees rotated around the screen normal since the last `lift` event.
     private(set) var yawSinceLift: Double = 0
+    /// 0...1 strength of the most recent lift (stub: 1). Input agent fills this in.
+    private(set) var liftStrength: Double = 1
+    /// Rotation accumulated so far in the current toss, nil when not tossing.
+    private(set) var tossLive: TossRotation?
+    /// Latest raw rotation rate, rad/s.
+    private(set) var rotationRate = Vec3.zero
 
     private var events: [GestureEvent] = []
     private var lastTimestamp: Double?

@@ -11,6 +11,9 @@ final class MotionInput {
         var yawSinceLift: Double
         var inFreefall: Bool
         var events: [GestureEvent]
+        var liftStrength: Double
+        var tossLive: TossRotation?
+        var rotationRate: Vec3
     }
 
     private let manager = CMMotionManager()
@@ -55,7 +58,10 @@ final class MotionInput {
             gravity: detector.gravity,
             yawSinceLift: detector.yawSinceLift,
             inFreefall: detector.inFreefall,
-            events: detector.drainEvents()
+            events: detector.drainEvents(),
+            liftStrength: detector.liftStrength,
+            tossLive: detector.tossLive,
+            rotationRate: detector.rotationRate
         )
     }
 
