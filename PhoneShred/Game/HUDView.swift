@@ -232,7 +232,8 @@ struct PopupView: View {
         let scale = 1.5 - 0.5 * eased
         let fade = age < 1.3 ? 1.0 : max(0, 1 - (age - 1.3) / 0.5)
         let title = HUDText.wrap(popup.title, maxChars: 18)
-        let longest = title.split(separator: Character("\n")).map { $0.count }.max() ?? 0
+        let titleLines: [String] = title.components(separatedBy: "\n")
+        let longest: Int = titleLines.map { (line: String) -> Int in line.count }.max() ?? 0
         let titlePixel: CGFloat = longest <= 12 ? 4 : 3
 
         VStack(spacing: 6) {
