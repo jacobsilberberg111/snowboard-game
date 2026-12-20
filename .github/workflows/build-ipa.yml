@@ -1,0 +1,40 @@
+name: Build unsigned IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pick latest Xcode
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_16*.app | sort -V | tail -1)" && xcodebuild -version
+
+      - name: Build (no signing)
+        run: |
+          set -o pipefail
+          xcodebuild -project PhoneShred.xcodeproj -target PhoneShred \
+            -configuration Release -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log | grep -E "error:|warning: unre|BUILD" || true
+          if ! grep -q "BUILD SUCCEEDED" build.log; then
+            grep -E "^/.*error:" build.log | sort -u | head -40 | while IFS= read -r line; do
+              f=$(echo "$line" | cut -d: -f1 | sed "s|$PWD/||"); l=$(echo "$line" | cut -d: -f2)
+              echo "::error file=$f,line=$l::$(echo "$line" | cut -d: -f4- )"
+            done
+            exit 1
+          fi
+
+      - name: Package IPA
+        run: |
+          mkdir -p out/Payload
+          cp -R build/Release-iphoneos/PhoneShred.app out/Payload/
+          cd out && zip -qry PhoneShred.ipa Payload && ls -la
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PhoneShred-ipa
+          path: out/PhoneShred.ipa
