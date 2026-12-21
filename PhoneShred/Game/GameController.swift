@@ -2,52 +2,13 @@ import SceneKit
 import SwiftUI
 import UIKit
 
-/// Everything the HUD needs for one frame. Built on the render thread,
-/// handed to the main thread as an immutable value.
-struct HUDSnapshot: Equatable {
-    var score = 0
-    var combo = 1
-    var comboFraction = 0.0
-    var popups: [Popup] = []
-    var hint: String?
-    var state: RiderState = .countdown
-    var countdown = 3.5
-    var balance = 0.0
-    var isGrinding = false
-    var grabsAllowed = false
-    var speedKmh = 0
-    var tricksLanded = 0
-    var bestTrickName: String?
-    var bestTrickPoints = 0
-    var effectiveGoofy = false
-    var timeScale = 1.0
-    /// Render clock, used for pulsing text.
-    var time = 0.0
-}
-
-/// Main-thread model the SwiftUI HUD observes.
-final class HUDModel: ObservableObject {
-    @Published private(set) var snapshot = HUDSnapshot()
-    @Published private(set) var paused = false
-    @Published private(set) var best = 0
-    @Published private(set) var newBest = false
-
-    func apply(_ s: HUDSnapshot) {
-        if s != snapshot { snapshot = s }
-    }
-
-    func setPaused(_ p: Bool) {
-        if p != paused { paused = p }
-    }
-
-    func setBest(_ value: Int, newBest isNew: Bool) {
-        best = value
-        newBest = isNew
-    }
-}
-
 /// Owns the simulation and the 3D world. The sim is only ever touched on the
 /// SceneKit render thread; the UI talks to it through lock-guarded requests.
+///
+/// Feedback: every frame the sim's `[FeelEvent]` + `FeelState` go straight from
+/// the render thread to the haptics and audio engines (each does its own
+/// thread hand-off), and are accumulated for the HUD so it sees every event
+/// exactly once even though it's published at a lower rate.
 final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate {
     let sim: GameSim
     let world: GameWorld
@@ -56,8 +17,11 @@ final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate
     /// Settings, read once when the run starts.
     let pixelScale: CGFloat
     let flipHorizonLock: Bool
-    private let hapticsEnabled: Bool
     private let settings: GameSettings
+
+    /// Feedback engines; nil when switched off in settings.
+    private let haptics: HapticsEngine?
+    private let audio: AudioEngine?
 
     // Requests from the main thread (guarded by `lock`).
     private let lock = NSLock()
@@ -72,8 +36,12 @@ final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate
     private var lastPopupIDs: [Int] = []
     private var finishRecorded = false
     private var lastPublished: HUDSnapshot?
+    /// Events since the last HUD publish.
+    private var hudEvents: [FeelEvent] = []
 
+    // Main-thread state.
     private var observingAppState = false
+    private var feedbackRunning = false
 
     init(settings: GameSettings) {
         self.settings = settings
@@ -81,13 +49,16 @@ final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate
         world = GameWorld(course: .standard)
         pixelScale = settings.pixelSize.contentScale
         flipHorizonLock = settings.flipHorizonLock
-        hapticsEnabled = settings.haptics
+        haptics = settings.haptics ? HapticsEngine() : nil
+        audio = settings.sound ? AudioEngine() : nil
         super.init()
         hud.setBest(settings.bestScore, newBest: false)
     }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        haptics?.stop()
+        audio?.stop()
     }
 
     // MARK: Lifecycle (main thread)
@@ -95,28 +66,54 @@ final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate
     func start() {
         MotionInput.shared.start()
         UIApplication.shared.isIdleTimerDisabled = true
+        if !feedbackRunning {
+            feedbackRunning = true
+            haptics?.start()
+            audio?.start()
+        }
         if !observingAppState {
             observingAppState = true
-            NotificationCenter.default.addObserver(
-                self,
-                selector: #selector(appWillResignActive),
-                name: UIApplication.willResignActiveNotification,
-                object: nil
-            )
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(appWillResignActive),
+                               name: UIApplication.willResignActiveNotification, object: nil)
+            center.addObserver(self, selector: #selector(appDidEnterBackground),
+                               name: UIApplication.didEnterBackgroundNotification, object: nil)
+            center.addObserver(self, selector: #selector(appWillEnterForeground),
+                               name: UIApplication.willEnterForegroundNotification, object: nil)
         }
     }
 
     func stop() {
         MotionInput.shared.stop()
         UIApplication.shared.isIdleTimerDisabled = false
+        if feedbackRunning {
+            feedbackRunning = false
+            haptics?.stop()
+            audio?.stop()
+        }
         if observingAppState {
             observingAppState = false
-            NotificationCenter.default.removeObserver(self, name: UIApplication.willResignActiveNotification, object: nil)
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: UIApplication.willResignActiveNotification, object: nil)
+            center.removeObserver(self, name: UIApplication.didEnterBackgroundNotification, object: nil)
+            center.removeObserver(self, name: UIApplication.willEnterForegroundNotification, object: nil)
         }
     }
 
     @objc private func appWillResignActive() {
         setPaused(true)
+    }
+
+    @objc private func appDidEnterBackground() {
+        guard feedbackRunning else { return }
+        haptics?.suspend()
+        audio?.suspend()
+    }
+
+    @objc private func appWillEnterForeground() {
+        guard feedbackRunning else { return }
+        haptics?.resume()
+        audio?.resume()
     }
 
     // MARK: Requests (main thread)
@@ -179,9 +176,10 @@ final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate
             sim.restart()
             finishRecorded = false
             forcePublish = true
+            hudEvents.removeAll()
         }
 
-        var haptics: [SimHaptic] = []
+        var events: [FeelEvent] = []
         if !paused {
             var input = SimInput()
             input.gravity = motion.gravity
@@ -190,10 +188,24 @@ final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate
             input.events = motion.events
             input.grabZone = zone
             input.recenter = recenter
-            haptics = sim.step(realDt: dt, input: input)
+            input.liftStrength = motion.liftStrength
+            input.tossLive = motion.tossLive
+            input.rotationRate = motion.rotationRate
+            events = sim.step(realDt: dt, input: input)
+            // Keep the detector's own tilt neutral in step with the sim's calibration.
+            if recenter || events.contains(.go) {
+                MotionInput.shared.recalibrate()
+            }
         }
 
         world.sync(sim: sim, realDt: paused ? 0 : dt, flipHorizonLock: flipHorizonLock)
+
+        // Feedback first, every frame, before any HUD throttling.
+        let feel = sim.feelState
+        let rider = sim.state
+        haptics?.update(events: events, feel: feel, rider: rider, paused: paused, dt: dt)
+        audio?.update(events: events, feel: feel, rider: rider, paused: paused, dt: dt)
+        hudEvents.append(contentsOf: events)
 
         var finishedScore: Int?
         if sim.state == .finished && !finishRecorded {
@@ -206,15 +218,18 @@ final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate
         let popupsChanged = ids != lastPopupIDs
         lastPopupIDs = ids
 
-        let shouldBuild = forcePublish || popupsChanged || !haptics.isEmpty
-            || finishedScore != nil || frameCount % 2 == 0
+        let hasEvents = !hudEvents.isEmpty
+        let shouldBuild = forcePublish || popupsChanged || hasEvents
+            || finishedScore != nil || frameCount % 3 == 0
         guard shouldBuild else { return }
 
-        let snap = makeSnapshot(time: time)
-        let toPlay: [SimHaptic] = hapticsEnabled ? haptics : []
-        if !forcePublish, finishedScore == nil, toPlay.isEmpty, lastPublished == snap {
+        var snap = HUDSnapshot.make(from: sim, time: time)
+        // Exactly the events since the last publish (never a stale batch while paused).
+        snap.events = hudEvents
+        if !forcePublish, finishedScore == nil, !hasEvents, lastPublished == snap {
             return
         }
+        hudEvents.removeAll(keepingCapacity: true)
         lastPublished = snap
 
         let hud = self.hud
@@ -226,48 +241,6 @@ final class GameController: NSObject, ObservableObject, SCNSceneRendererDelegate
                 settings.record(score: score)
                 hud.setBest(settings.bestScore, newBest: score > previousBest && score > 0)
             }
-            for h in toPlay {
-                GameController.play(h)
-            }
-        }
-    }
-
-    private func makeSnapshot(time: TimeInterval) -> HUDSnapshot {
-        var s = HUDSnapshot()
-        s.score = sim.score
-        s.combo = sim.combo
-        s.comboFraction = max(0, min(1, sim.comboTimer / GameSim.comboWindow))
-        s.popups = sim.popups
-        s.hint = sim.hint
-        s.state = sim.state
-        s.countdown = sim.countdown
-        s.balance = sim.balance
-        s.isGrinding = sim.isGrinding
-        s.grabsAllowed = sim.grabsAllowed
-        s.speedKmh = sim.speedKmh
-        s.tricksLanded = sim.tricksLanded
-        if let best = sim.bestTrick {
-            s.bestTrickName = best.name
-            s.bestTrickPoints = best.points
-        }
-        s.effectiveGoofy = sim.effectiveGoofy
-        s.timeScale = sim.timeScale
-        s.time = time
-        return s
-    }
-
-    // MARK: Haptics (main thread)
-
-    private static func play(_ h: SimHaptic) {
-        switch h {
-        case .light:
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        case .medium:
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        case .heavy:
-            UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
-        case .success:
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
         }
     }
 }

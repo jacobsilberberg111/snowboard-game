@@ -8,7 +8,7 @@ struct SettingsView: View {
         ZStack {
             NightBackdrop()
             Color.black.opacity(0.35).ignoresSafeArea()
-            VStack(spacing: 12) {
+            VStack(spacing: 10) {
                 PixelText("SETTINGS", pixel: 5, color: Palette.gold)
                     .padding(.top, 24)
                     .padding(.bottom, 8)
@@ -23,6 +23,7 @@ struct SettingsView: View {
                 }
                 row("FLIP RAIL VIEW", settings.flipHorizonLock ? "ON" : "OFF") { settings.flipHorizonLock.toggle() }
                 row("HAPTICS", settings.haptics ? "ON" : "OFF") { settings.haptics.toggle() }
+                row("SOUND", settings.sound ? "ON" : "OFF") { settings.sound.toggle() }
 
                 PixelText("FLIP RAIL VIEW: TURN ON IF\nTHE VIEW TWISTS THE WRONG\nWAY ON BOARDSLIDES", pixel: 2, color: Palette.steelLight, outline: nil)
                     .padding(.top, 6)
@@ -46,6 +47,6 @@ struct SettingsView: View {
             PixelButton(title: value, pixel: 3, action: action)
                 .frame(width: 140)
         }
-        .frame(height: 54)
+        .frame(height: 50)
     }
 }

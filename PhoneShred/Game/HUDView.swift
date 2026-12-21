@@ -10,21 +10,31 @@ struct HUDView: View {
     let exit: () -> Void
 
     private var snap: HUDSnapshot { hud.snapshot }
+    private var fx: HUDFX { hud.fx }
     private var finished: Bool { snap.state == .finished }
+    private var slowMo: Bool { snap.timeScale < 1 && !finished }
 
     var body: some View {
         ZStack {
-            if snap.timeScale < 1 && !finished {
-                SlowMoVignette()
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
+            ZStack {
+                if slowMo {
+                    SlowMoOverlay()
+                        .transition(.opacity.combined(with: .scale(scale: 1.25)))
+                }
             }
+            .allowsHitTesting(false)
+            .animation(.easeOut(duration: 0.18), value: slowMo)
 
             if snap.grabsAllowed && !finished {
                 GrabZonesOverlay(goofy: snap.effectiveGoofy, active: activeZone)
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
             }
+
+            ScreenFlash(trigger: fx.flashSerial, strength: fx.flashStrength,
+                        color: fx.flashIsBail ? Palette.hot : Color.white)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
 
             mainLayer
 
@@ -44,15 +54,20 @@ struct HUDView: View {
             Spacer(minLength: 0)
             VStack(spacing: 18) {
                 hintView
+                if let deg = snap.trickDegrees, deg > 0 {
+                    TrickCounter(degrees: deg, quality: snap.trickQuality)
+                }
                 popupStack
                 if snap.isGrinding {
-                    BalanceMeter(balance: snap.balance)
+                    BalanceMeter(balance: snap.balance, time: snap.time)
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
                 }
             }
+            .animation(HUDAnim.pop, value: snap.isGrinding)
             .allowsHitTesting(false)
             Spacer(minLength: 0)
             if !finished {
-                PixelText("\(snap.speedKmh) KM/H", pixel: 2.5, color: Palette.ice)
+                PixelText("\(snap.speedKmh) KM/H", pixel: 2.5, color: snap.speedKmh >= 85 ? Palette.gold : Palette.ice)
                     .allowsHitTesting(false)
                     .padding(.bottom, 10 + bottomInset)
             }
@@ -69,13 +84,18 @@ struct HUDView: View {
             }
             Spacer(minLength: 0)
             VStack(alignment: .trailing, spacing: 6) {
-                PixelText("\(snap.score)", pixel: 4, color: Palette.snow)
-                if snap.combo > 1 || snap.comboFraction > 0 {
-                    HStack(spacing: 6) {
-                        PixelText("X\(snap.combo)", pixel: 3, color: Palette.gold)
-                        ComboBar(fraction: snap.comboFraction)
+                ScorePunch(score: snap.score)
+                ZStack(alignment: .trailing) {
+                    if comboShowing {
+                        ComboMeter(combo: snap.combo, fraction: snap.comboFraction, pulse: fx.comboPulse)
+                            .transition(.slam)
+                    }
+                    if snap.time - fx.comboBreakTime < 0.7 {
+                        ComboShatter(text: "X\(fx.comboBreakValue)")
+                            .id(fx.comboBreak)
                     }
                 }
+                .animation(HUDAnim.slam, value: comboShowing)
             }
             .allowsHitTesting(false)
         }
@@ -83,35 +103,71 @@ struct HUDView: View {
         .padding(.top, 8)
     }
 
+    private var comboShowing: Bool { snap.combo > 1 || snap.comboFraction > 0 }
+
     // MARK: Hint
 
-    @ViewBuilder
+    /// Every new hint (3, 2, 1, GO!, grab names...) slams in; the toss prompt carries a timer.
     private var hintView: some View {
-        if let hint = snap.hint {
-            let pulse = CGFloat(1 + 0.08 * sin(snap.time * 10))
-            if hint == "TOSS IT!" {
-                PixelText(hint, pixel: 7, color: Palette.gold)
-                    .scaleEffect(pulse)
-            } else if !hint.isEmpty && hint.allSatisfy({ $0.isNumber }) {
-                let frac = snap.countdown - floor(snap.countdown)
-                PixelText(hint, pixel: 14, color: Palette.snow)
-                    .scaleEffect(CGFloat(1 + 0.3 * frac))
-            } else if hint == "HOLD STILL" {
-                PixelText(hint, pixel: 5, color: Palette.ice)
-                    .scaleEffect(pulse)
-            } else {
-                PixelText(HUDText.wrap(hint, maxChars: 18), pixel: 3, color: Palette.snow)
+        let goVisible = snap.hint == nil && snap.time - fx.goTime < 0.75 && snap.time >= fx.goTime
+        return ZStack {
+            if let hint = snap.hint {
+                hintContent(hint)
+                    .id(hint)
+                    .transition(.slam)
+            } else if goVisible {
+                PixelText("GO!", pixel: 16, color: Palette.aurora)
+                    .id("go-\(fx.goSerial)")
+                    .transition(.slam)
             }
+        }
+        .animation(HUDAnim.slam, value: snap.hint)
+        .animation(HUDAnim.slam, value: goVisible)
+    }
+
+    @ViewBuilder
+    private func hintContent(_ hint: String) -> some View {
+        let pulse = CGFloat(1 + 0.08 * sin(snap.time * 10))
+        if hint == "TOSS IT!" {
+            let total = max(0.05, fx.tossWindowMax)
+            TossPrompt(fraction: (snap.tossWindow ?? 0) / total, time: snap.time)
+        } else if !hint.isEmpty && hint.allSatisfy({ $0.isNumber }) {
+            PixelText(hint, pixel: 16, color: Palette.snow)
+        } else if hint == "POP!" {
+            // Kicker lip coming up: big, urgent, can't miss it.
+            PixelText(hint, pixel: 9, color: Palette.gold)
+                .scaleEffect(CGFloat(1 + 0.1 * sin(snap.time * 24)))
+        } else if hint == "HOLD STILL" {
+            PixelText(hint, pixel: 5, color: Palette.ice)
+                .scaleEffect(pulse)
+        } else {
+            PixelText(HUDText.wrap(hint, maxChars: 18), pixel: 3, color: Palette.snow)
         }
     }
 
     // MARK: Popups
 
     private var popupStack: some View {
-        VStack(spacing: 10) {
+        let age = snap.time - fx.stampTime
+        let stampVisible = age >= 0 && age < 1.2
+        return VStack(spacing: 10) {
             ForEach(snap.popups) { popup in
                 PopupView(popup: popup)
+                    .transition(.slam)
             }
+        }
+        .animation(HUDAnim.slam, value: snap.popups.map { $0.id })
+        .overlay(alignment: .bottom) {
+            ZStack {
+                if stampVisible {
+                    GradeStamp(grade: fx.stampGrade)
+                        .opacity(age > 0.9 ? max(0, (1.2 - age) / 0.3) : 1)
+                        .id(fx.stampSerial)
+                        .transition(.slam)
+                }
+            }
+            .animation(HUDAnim.slam, value: fx.stampSerial)
+            .offset(y: 50)
         }
     }
 
@@ -211,6 +267,15 @@ enum HUDText {
         if !current.isEmpty { lines.append(current) }
         return lines.joined(separator: "\n")
     }
+
+    /// Character count of the longest line.
+    static func longestLine(_ s: String) -> Int {
+        var best = 0
+        for line in s.split(separator: "\n", omittingEmptySubsequences: false) {
+            best = max(best, line.count)
+        }
+        return best
+    }
 }
 
 struct PopupView: View {
@@ -227,75 +292,20 @@ struct PopupView: View {
 
     var body: some View {
         let age = popup.age
-        let appear = min(max(age / 0.15, 0), 1)
-        let eased = 1 - (1 - appear) * (1 - appear)
-        let scale = 1.5 - 0.5 * eased
         let fade = age < 1.3 ? 1.0 : max(0, 1 - (age - 1.3) / 0.5)
         let title = HUDText.wrap(popup.title, maxChars: 18)
-        let titleLines: [String] = title.components(separatedBy: "\n")
-        let longest: Int = titleLines.map { (line: String) -> Int in line.count }.max() ?? 0
+        let longest = HUDText.longestLine(title)
         let titlePixel: CGFloat = longest <= 12 ? 4 : 3
 
         VStack(spacing: 6) {
             PixelText(title, pixel: titlePixel, color: color)
             if !popup.subtitle.isEmpty {
-                PixelText(HUDText.wrap(popup.subtitle, maxChars: 22), pixel: 2.5, color: Palette.ice)
+                PixelText(HUDText.wrap(popup.subtitle, maxChars: 22), pixel: 2.5,
+                          color: popup.style == .trick || popup.style == .sketchy ? Palette.gold : Palette.ice)
             }
         }
-        .scaleEffect(CGFloat(scale))
         .opacity(fade)
-        .offset(y: CGFloat(-age * 10))
-    }
-}
-
-struct ComboBar: View {
-    let fraction: Double
-
-    var body: some View {
-        let lit = Int((max(0, min(1, fraction)) * 8).rounded(.up))
-        HStack(spacing: 2) {
-            ForEach(0..<8, id: \.self) { i in
-                Rectangle()
-                    .fill(i < lit ? Palette.gold : Palette.steelDark)
-                    .frame(width: 7, height: 10)
-            }
-        }
-        .padding(3)
-        .background(Rectangle().fill(Palette.ink))
-    }
-}
-
-struct BalanceMeter: View {
-    let balance: Double
-
-    var body: some View {
-        let w: CGFloat = 240
-        let h: CGFloat = 16
-        let x = CGFloat(clamp(balance / 25, -1, 1)) * (w / 2)
-        VStack(spacing: 6) {
-            PixelText("BALANCE", pixel: 2, color: Palette.snow)
-            ZStack {
-                HStack(spacing: 0) {
-                    Rectangle().fill(Palette.hot).frame(width: w * 0.14)
-                    Rectangle().fill(Palette.gold).frame(width: w * 0.16)
-                    Rectangle().fill(Palette.aurora).frame(width: w * 0.40)
-                    Rectangle().fill(Palette.gold).frame(width: w * 0.16)
-                    Rectangle().fill(Palette.hot).frame(width: w * 0.14)
-                }
-                .frame(width: w, height: h)
-                Rectangle()
-                    .fill(Palette.ink.opacity(0.6))
-                    .frame(width: 2, height: h)
-                Rectangle()
-                    .fill(Palette.snow)
-                    .frame(width: 6, height: h + 12)
-                    .overlay(Rectangle().stroke(Palette.ink, lineWidth: 2))
-                    .offset(x: x)
-            }
-            .frame(width: w, height: h + 12)
-            .padding(.horizontal, 3)
-            .background(Rectangle().fill(Palette.ink).frame(height: h + 6))
-        }
+        .offset(y: CGFloat(-max(0, age - 0.25) * 12))
     }
 }
 
@@ -336,14 +346,5 @@ struct GrabZonesOverlay: View {
                 .strokeBorder(Palette.ice.opacity(on ? 0.7 : 0.25), style: StrokeStyle(lineWidth: 3, dash: [9, 6]))
             PixelText(label, pixel: 3, color: on ? Palette.gold : Palette.snow.opacity(0.8))
         }
-    }
-}
-
-/// Cold tint around the edges while time is slowed for a trick.
-struct SlowMoVignette: View {
-    var body: some View {
-        Rectangle()
-            .strokeBorder(Palette.ice.opacity(0.35), lineWidth: 10)
-            .background(Palette.ice.opacity(0.06))
     }
 }
