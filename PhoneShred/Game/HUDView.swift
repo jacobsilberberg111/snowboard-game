@@ -2,6 +2,10 @@ import SwiftUI
 
 /// Chunky pixel HUD drawn over the 3D view. Only the buttons and overlays take
 /// touches; everything else lets them through to the grab layer underneath.
+///
+/// Layout (see `HUDLayout`): top corners = pause / recenter / speed and score / combo;
+/// the middle of the screen stays clear for the rider and the feature ahead; every
+/// trick reaction lives in one bottom band (headline, prompt, two-line trick feed).
 struct HUDView: View {
     @ObservedObject var hud: HUDModel
     let controller: GameController
@@ -19,7 +23,7 @@ struct HUDView: View {
             ZStack {
                 if slowMo {
                     SlowMoOverlay()
-                        .transition(.opacity.combined(with: .scale(scale: 1.25)))
+                        .transition(.opacity)
                 }
             }
             .allowsHitTesting(false)
@@ -49,38 +53,34 @@ struct HUDView: View {
     // MARK: Main layer
 
     private var mainLayer: some View {
-        VStack(spacing: 0) {
-            topBar
-            Spacer(minLength: 0)
-            VStack(spacing: 18) {
-                hintView
-                if let deg = snap.trickDegrees, deg > 0 {
-                    TrickCounter(degrees: deg, quality: snap.trickQuality)
-                }
-                popupStack
-                if snap.isGrinding {
-                    BalanceMeter(balance: snap.balance, time: snap.time)
-                        .transition(.scale(scale: 0.6).combined(with: .opacity))
+        ZStack {
+            VStack(spacing: 0) {
+                topBar
+                Spacer(minLength: 0)
+                if !finished {
+                    bottomBand
+                        .padding(.bottom, 6 + bottomInset)
                 }
             }
-            .animation(HUDAnim.pop, value: snap.isGrinding)
-            .allowsHitTesting(false)
-            Spacer(minLength: 0)
-            if !finished {
-                PixelText("\(snap.speedKmh) KM/H", pixel: 2.5, color: snap.speedKmh >= 85 ? Palette.gold : Palette.ice)
-                    .allowsHitTesting(false)
-                    .padding(.bottom, 10 + bottomInset)
-            }
+            countdownCue
+                .allowsHitTesting(false)
         }
     }
 
     private var topBar: some View {
         HStack(alignment: .top, spacing: 8) {
             if !finished {
-                PixelButton(title: "II", pixel: 3) { controller.setPaused(true) }
-                    .frame(width: 60, height: 46)
-                PixelButton(title: "RE", pixel: 3) { controller.requestRecenter() }
-                    .frame(width: 60, height: 46)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        PixelButton(title: "II", pixel: 2.5) { controller.setPaused(true) }
+                            .frame(width: 50, height: 40)
+                        PixelButton(title: "RE", pixel: 2.5) { controller.requestRecenter() }
+                            .frame(width: 50, height: 40)
+                    }
+                    PixelText("\(snap.speedKmh) KM/H", pixel: 2,
+                              color: snap.speedKmh >= 85 ? Palette.gold : Palette.ice)
+                        .allowsHitTesting(false)
+                }
             }
             Spacer(minLength: 0)
             VStack(alignment: .trailing, spacing: 6) {
@@ -88,87 +88,143 @@ struct HUDView: View {
                 ZStack(alignment: .trailing) {
                     if comboShowing {
                         ComboMeter(combo: snap.combo, fraction: snap.comboFraction, pulse: fx.comboPulse)
-                            .transition(.slam)
+                            .transition(.pop)
                     }
                     if snap.time - fx.comboBreakTime < 0.7 {
                         ComboShatter(text: "X\(fx.comboBreakValue)")
                             .id(fx.comboBreak)
                     }
                 }
-                .animation(HUDAnim.slam, value: comboShowing)
+                .animation(HUDAnim.pop, value: comboShowing)
             }
             .allowsHitTesting(false)
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
     }
 
     private var comboShowing: Bool { snap.combo > 1 || snap.comboFraction > 0 }
 
-    // MARK: Hint
+    // MARK: Countdown (the only thing allowed in the middle, and only before the run)
 
-    /// Every new hint (3, 2, 1, GO!, grab names...) slams in; the toss prompt carries a timer.
-    private var hintView: some View {
-        let goVisible = snap.hint == nil && snap.time - fx.goTime < 0.75 && snap.time >= fx.goTime
+    private var countdownCue: some View {
+        let cue: String? = snap.state == .countdown ? snap.hint : nil
+        let goVisible = cue == nil && snap.time - fx.goTime < 0.6 && snap.time >= fx.goTime
         return ZStack {
-            if let hint = snap.hint {
-                hintContent(hint)
-                    .id(hint)
+            if let cue {
+                countdownContent(cue)
+                    .id(cue)
                     .transition(.slam)
             } else if goVisible {
-                PixelText("GO!", pixel: 16, color: Palette.aurora)
+                PixelText("GO!", pixel: 10, color: Palette.aurora)
                     .id("go-\(fx.goSerial)")
                     .transition(.slam)
             }
         }
-        .animation(HUDAnim.slam, value: snap.hint)
+        .animation(HUDAnim.slam, value: cue)
         .animation(HUDAnim.slam, value: goVisible)
     }
 
     @ViewBuilder
-    private func hintContent(_ hint: String) -> some View {
-        let pulse = CGFloat(1 + 0.08 * sin(snap.time * 10))
-        if hint == "TOSS IT!" {
-            let total = max(0.05, fx.tossWindowMax)
-            TossPrompt(fraction: (snap.tossWindow ?? 0) / total, time: snap.time)
-        } else if !hint.isEmpty && hint.allSatisfy({ $0.isNumber }) {
-            PixelText(hint, pixel: 16, color: Palette.snow)
-        } else if hint == "POP!" {
-            // Kicker lip coming up: big, urgent, can't miss it.
-            PixelText(hint, pixel: 9, color: Palette.gold)
-                .scaleEffect(CGFloat(1 + 0.1 * sin(snap.time * 24)))
+    private func countdownContent(_ hint: String) -> some View {
+        if !hint.isEmpty && hint.allSatisfy({ $0.isNumber }) {
+            PixelText(hint, pixel: 14, color: Palette.snow)
         } else if hint == "HOLD STILL" {
-            PixelText(hint, pixel: 5, color: Palette.ice)
-                .scaleEffect(pulse)
+            PixelText(hint, pixel: 4, color: Palette.ice)
+                .scaleEffect(CGFloat(1 + 0.06 * sin(snap.time * 10)))
         } else {
-            PixelText(HUDText.wrap(hint, maxChars: 18), pixel: 3, color: Palette.snow)
+            PixelText(HUDText.wrap(HUDText.clean(hint), maxChars: 18), pixel: 3, color: Palette.snow)
         }
     }
 
-    // MARK: Popups
+    // MARK: Bottom band
 
-    private var popupStack: some View {
-        let age = snap.time - fx.stampTime
-        let stampVisible = age >= 0 && age < 1.2
-        return VStack(spacing: 10) {
-            ForEach(snap.popups) { popup in
-                PopupView(popup: popup)
-                    .transition(.slam)
+    private var bottomBand: some View {
+        VStack(spacing: 4) {
+            headlineSlot
+                .frame(height: HUDLayout.headlineHeight)
+            promptSlot
+                .frame(height: HUDLayout.promptHeight)
+            feedSlot
+                .frame(height: HUDLayout.feedHeight, alignment: .bottom)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 12)
+        .allowsHitTesting(false)
+    }
+
+    /// Rotation counter while a trick plays back; otherwise a brief big-moment flash.
+    private var headlineSlot: some View {
+        let big = HUDLayout.headline(snap.popups)
+        let degrees = snap.trickDegrees ?? 0
+        let counting = degrees > 0
+        return ZStack {
+            if counting {
+                TrickCounter(degrees: degrees, quality: snap.trickQuality)
+                    .transition(.opacity)
+            } else if let big {
+                BigMoment(popup: big)
+                    .id(big.id)
+                    .transition(.pop)
             }
         }
-        .animation(HUDAnim.slam, value: snap.popups.map { $0.id })
-        .overlay(alignment: .bottom) {
+        .animation(HUDAnim.pop, value: big?.id)
+        .animation(.easeOut(duration: 0.12), value: counting)
+    }
+
+    /// Riding prompts: POP!, TOSS IT!, grab / rail names, REGRIP, plus the balance meter.
+    private var promptSlot: some View {
+        let hint: String? = snap.state == .countdown ? nil : snap.hint
+        return VStack(spacing: 6) {
             ZStack {
-                if stampVisible {
-                    GradeStamp(grade: fx.stampGrade)
-                        .opacity(age > 0.9 ? max(0, (1.2 - age) / 0.3) : 1)
-                        .id(fx.stampSerial)
-                        .transition(.slam)
+                if let hint {
+                    promptContent(hint)
+                        .id(hint)
+                        .transition(.pop)
                 }
             }
-            .animation(HUDAnim.slam, value: fx.stampSerial)
-            .offset(y: 50)
+            .animation(HUDAnim.pop, value: hint)
+            if snap.isGrinding {
+                BalanceMeter(balance: snap.balance, time: snap.time)
+                    .transition(.opacity)
+            }
         }
+        .animation(HUDAnim.pop, value: snap.isGrinding)
+    }
+
+    @ViewBuilder
+    private func promptContent(_ hint: String) -> some View {
+        if hint == "TOSS IT!" {
+            let total = max(0.05, fx.tossWindowMax)
+            TossPrompt(fraction: (snap.tossWindow ?? 0) / total, time: snap.time)
+        } else if hint == "POP!" {
+            // Kicker lip coming up: urgent, but small and below the rider.
+            PixelText(hint, pixel: 5, color: Palette.gold)
+                .scaleEffect(CGFloat(1 + 0.08 * sin(snap.time * 24)))
+        } else {
+            let text = HUDText.clean(hint)
+            PixelText(HUDText.wrap(text, maxChars: 22), pixel: text.count <= 12 ? 3 : 2.5, color: promptColor(text))
+        }
+    }
+
+    private func promptColor(_ text: String) -> Color {
+        if text == "REGRIP" { return Palette.hot }
+        if text == "HOLD TO GRAB" { return Palette.ice }
+        if snap.feel.grabbing { return Palette.gold }
+        return Palette.snow
+    }
+
+    /// The last two tricks / events, newest at the bottom, older one dimmed.
+    private var feedSlot: some View {
+        let lines = HUDLayout.feed(snap.popups)
+        let newestID = lines.last?.id
+        return VStack(spacing: 4) {
+            ForEach(lines) { p in
+                FeedLine(popup: p, newest: p.id == newestID)
+                    .transition(.feed)
+            }
+        }
+        .animation(HUDAnim.pop, value: lines.map { $0.id })
     }
 
     // MARK: Results
@@ -268,6 +324,11 @@ enum HUDText {
         return lines.joined(separator: "\n")
     }
 
+    /// Upper-cased, with characters the pixel font doesn't have swapped for ones it does.
+    static func clean(_ s: String) -> String {
+        s.uppercased().replacingOccurrences(of: "&", with: "+")
+    }
+
     /// Character count of the longest line.
     static func longestLine(_ s: String) -> Int {
         var best = 0
@@ -278,38 +339,9 @@ enum HUDText {
     }
 }
 
-struct PopupView: View {
-    let popup: Popup
-
-    private var color: Color {
-        switch popup.style {
-        case .trick: return Palette.snow
-        case .sketchy: return Palette.gold
-        case .bail: return Palette.hot
-        case .info: return Palette.aurora
-        }
-    }
-
-    var body: some View {
-        let age = popup.age
-        let fade = age < 1.3 ? 1.0 : max(0, 1 - (age - 1.3) / 0.5)
-        let title = HUDText.wrap(popup.title, maxChars: 18)
-        let longest = HUDText.longestLine(title)
-        let titlePixel: CGFloat = longest <= 12 ? 4 : 3
-
-        VStack(spacing: 6) {
-            PixelText(title, pixel: titlePixel, color: color)
-            if !popup.subtitle.isEmpty {
-                PixelText(HUDText.wrap(popup.subtitle, maxChars: 22), pixel: 2.5,
-                          color: popup.style == .trick || popup.style == .sketchy ? Palette.gold : Palette.ice)
-            }
-        }
-        .opacity(fade)
-        .offset(y: CGFloat(-max(0, age - 0.25) * 12))
-    }
-}
-
-/// Faint, labelled edge zones you press and hold to grab.
+/// Grab zones while airborne. The touch zones are big (see `GameView.zone`), but all
+/// that's drawn is a thin bar on each screen edge with a small label hugging it, so the
+/// landing stays visible. The zone you're holding lights up.
 struct GrabZonesOverlay: View {
     let goofy: Bool
     let active: GrabZone?
@@ -321,30 +353,59 @@ struct GrabZonesOverlay: View {
             let band = h * 0.25
             let side = w * 0.35
             ZStack {
-                zone(.nose, "NOSE")
-                    .frame(width: w, height: band)
-                    .position(x: w / 2, y: band / 2)
-                zone(.tail, "TAIL")
-                    .frame(width: w, height: band)
-                    .position(x: w / 2, y: h - band / 2)
-                zone(.left, TrickBook.grabName(.left, goofy: goofy).uppercased())
-                    .frame(width: side, height: max(0, h - band * 2))
-                    .position(x: side / 2, y: h / 2)
-                zone(.right, TrickBook.grabName(.right, goofy: goofy).uppercased())
-                    .frame(width: side, height: max(0, h - band * 2))
-                    .position(x: w - side / 2, y: h / 2)
+                if let a = active {
+                    let r = Self.rect(a, w: w, h: h, band: band, side: side)
+                    Rectangle()
+                        .fill(Palette.ice.opacity(0.08))
+                        .frame(width: r.width, height: r.height)
+                        .position(x: r.midX, y: r.midY)
+                }
+                edgeBar(.nose, horizontal: true, length: w * 0.5)
+                    .position(x: w / 2, y: 3)
+                edgeBar(.tail, horizontal: true, length: w * 0.5)
+                    .position(x: w / 2, y: h - 3)
+                edgeBar(.left, horizontal: false, length: h * 0.3)
+                    .position(x: 3, y: h / 2)
+                edgeBar(.right, horizontal: false, length: h * 0.3)
+                    .position(x: w - 3, y: h / 2)
+
+                label(.nose, "NOSE")
+                    .position(x: w / 2, y: max(70, band * 0.38))
+                label(.tail, "TAIL")
+                    .position(x: w / 2, y: h - 14)
+                label(.left, Self.vertical(TrickBook.grabName(.left, goofy: goofy)))
+                    .position(x: 16, y: h / 2)
+                label(.right, Self.vertical(TrickBook.grabName(.right, goofy: goofy)))
+                    .position(x: w - 16, y: h / 2)
             }
         }
     }
 
-    private func zone(_ z: GrabZone, _ label: String) -> some View {
+    private func edgeBar(_ z: GrabZone, horizontal: Bool, length: CGFloat) -> some View {
         let on = active == z
-        return ZStack {
-            Rectangle()
-                .fill(Palette.ice.opacity(on ? 0.22 : 0.07))
-            Rectangle()
-                .strokeBorder(Palette.ice.opacity(on ? 0.7 : 0.25), style: StrokeStyle(lineWidth: 3, dash: [9, 6]))
-            PixelText(label, pixel: 3, color: on ? Palette.gold : Palette.snow.opacity(0.8))
+        let thick: CGFloat = on ? 6 : 4
+        return Rectangle()
+            .fill(on ? Palette.gold : Palette.ice.opacity(0.4))
+            .frame(width: horizontal ? length : thick, height: horizontal ? thick : length)
+    }
+
+    private func label(_ z: GrabZone, _ text: String) -> some View {
+        let on = active == z
+        return PixelText(text, pixel: 2, color: on ? Palette.gold : Palette.snow)
+            .opacity(on ? 1 : 0.55)
+    }
+
+    /// Stacks the letters so a side label hugs the screen edge.
+    static func vertical(_ name: String) -> String {
+        HUDText.clean(name).filter { $0 != " " }.map { String($0) }.joined(separator: "\n")
+    }
+
+    static func rect(_ z: GrabZone, w: CGFloat, h: CGFloat, band: CGFloat, side: CGFloat) -> CGRect {
+        switch z {
+        case .nose: return CGRect(x: 0, y: 0, width: w, height: band)
+        case .tail: return CGRect(x: 0, y: h - band, width: w, height: band)
+        case .left: return CGRect(x: 0, y: band, width: side, height: max(0, h - band * 2))
+        case .right: return CGRect(x: w - side, y: band, width: side, height: max(0, h - band * 2))
         }
     }
 }

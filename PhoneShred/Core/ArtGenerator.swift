@@ -64,33 +64,240 @@ enum ArtGenerator {
         return c
     }
 
+    // MARK: In-game atmosphere (shared by the renderer and Tools/preview)
+
+    /// Sun, sky and fog for the 3D park: a crisp late-afternoon light, warm sun
+    /// from behind-left of a rider heading downhill, cool blue-violet shadows,
+    /// haze that melts the far park into the sky's horizon.
+    struct Atmosphere {
+        /// World space (y up, downhill = -z), pointing at the sun.
+        var sunDirection: Vec3
+        /// Light colours for dynamic (SceneKit-lit) objects: rider, effects.
+        var sunLight: RGB
+        var ambientLight: RGB
+        /// Baked park lighting: what the sun adds, sky fill (facing up) and
+        /// bounce fill (facing down), multiplied with each surface's albedo.
+        var sunBake: (Double, Double, Double)
+        var skyFill: (Double, Double, Double)
+        var bounceFill: (Double, Double, Double)
+        var fog: RGB
+        var fogStart: Double
+        var fogEnd: Double
+        var zFar: Double
+        // Sky gradient (zenith -> horizon) and the warm glow low on the horizon.
+        var skyZenith: RGB
+        var skyHigh: RGB
+        var skyLow: RGB
+        var horizonHaze: RGB
+        var sunGlow: RGB
+        var sunDisk: RGB
+    }
+
+    static let atmosphere: Atmosphere = {
+        let elev = 38.0 * Double.pi / 180
+        let az = (-0.72, 0.69)      // horizontal (x, z): left and behind a downhill rider
+        let hl = (az.0 * az.0 + az.1 * az.1).squareRoot()
+        let dir = Vec3(az.0 / hl * cos(elev), sin(elev), az.1 / hl * cos(elev))
+        return Atmosphere(
+            sunDirection: dir,
+            sunLight: RGB(255, 236, 214), ambientLight: RGB(118, 132, 178),
+            sunBake: (0.44, 0.33, 0.06), skyFill: (0.57, 0.65, 0.88), bounceFill: (0.52, 0.54, 0.70),
+            fog: RGB(206, 216, 238), fogStart: 70, fogEnd: 300, zFar: 340,
+            skyZenith: RGB(34, 74, 166), skyHigh: RGB(70, 124, 208), skyLow: RGB(148, 186, 234),
+            horizonHaze: RGB(203, 214, 238), sunGlow: RGB(255, 222, 186), sunDisk: RGB(255, 250, 230))
+    }()
+
     // MARK: Equirectangular sky for the 3D scene
 
+    /// Panorama convention (2:1): u = 0.5 is straight ahead down the hill
+    /// (world -z), u = 0.25 is world -x, v = 0.5 the horizon.
     static func skyPanorama(width w: Int = 1024, height h: Int = 512) -> PixelCanvas {
-        let c = PixelCanvas(width: w, height: h, fill: fog)
+        let a = atmosphere
+        let c = PixelCanvas(width: w, height: h, fill: a.horizonHaze)
         var rng = SeededRandom(seed: 77)
         let horizonY = h / 2
+        let sun = a.sunDirection
+        let sunU = 0.5 + atan2(sun.x, -sun.z) / (2 * Double.pi)
+        let sunV = 0.5 - asin(sun.y) / Double.pi
+        func du(_ x: Int, _ u: Double) -> Double {
+            var d = abs(Double(x) / Double(w) - u)
+            if d > 0.5 { d = 1 - d }
+            return d
+        }
 
-        c.verticalGradient(y0: 0, y1: horizonY, stops: [skyTop, skyTop, skyMid, skyLow, horizon], bands: 8)
-        drawStars(c, rng: &rng, maxY: Int(Double(h) * 0.42), count: w * h / 500)
-        // Moon and aurora appear twice around the panorama so you see them whichever way you face.
-        for k in 0..<2 {
-            let off = Double(k) * Double(w) / 2
-            drawMoon(c, cx: off + Double(w) * 0.12, cy: Double(h) * 0.30, r: 12)
-            drawAurora(c, xStart: Int(off + Double(w) * 0.20), xEnd: Int(off + Double(w) * 0.46),
-                       baseY: Double(h) * 0.26, amp: 16, thickness: 10, seed: 0.4 + Double(k))
+        // Gradient: deep blue zenith to pale haze, banded + dithered.
+        c.verticalGradient(y0: 0, y1: horizonY, stops: [a.skyZenith, a.skyHigh, a.skyLow, a.horizonHaze], bands: 7)
+        // Warm glow toward the sun (wide, soft) and a thin warm band on the horizon
+        // all round: quantised to a few steps, dithered only between neighbours.
+        for y in Int(Double(h) * 0.08)..<horizonY {
+            let fy = Double(y) / Double(h)
+            for x in 0..<w {
+                let d = du(x, sunU)
+                let dv = fy - sunV
+                let glow = max(0, 1 - (d * d * 22 + dv * dv * 26)) * 0.7
+                let band = max(0, 1 - (0.5 - fy) * 7) * 0.4
+                let t = min(0.8, glow + band) * 6
+                guard t > 0.05 else { continue }
+                let step = t.rounded(.down)
+                let q = (t - step) > PixelCanvas.threshold(x, y) ? step + 1 : step
+                if q > 0 { c.set(x, y, c.get(x, y).mix(a.sunGlow, q / 6)) }
+            }
         }
-        var peaks: [(Double, Double)] = []
-        var x = 0.0
-        while x < Double(w) + 40 {
-            peaks.append((x, Double(horizonY) - rng.range(14, 46)))
-            x += rng.range(30, 70)
+        // A daytime moon, faint, on the far side of the sky.
+        drawDayMoon(c, cx: Double(w) * ((sunU + 0.42).truncatingRemainder(dividingBy: 1)), cy: Double(h) * 0.2, r: 7)
+        // Sun: halo rings and a pixel disk.
+        let sx = sunU * Double(w), sy = sunV * Double(h)
+        for (rr, t) in [(26.0, 0.22), (17.0, 0.38), (11.0, 0.6)] {
+            c.fillCircle(sx, sy, rr, a.sunGlow, coverage: t)
+            c.fillCircle(sx + Double(w), sy, rr, a.sunGlow, coverage: t)
+            c.fillCircle(sx - Double(w), sy, rr, a.sunGlow, coverage: t)
         }
-        drawMountains(c, horizonY: Double(horizonY) + 2, peaks: peaks, slope: 0.9)
-        // Haze band so the mountains melt into the fog at the horizon.
-        for y in (horizonY - 14)..<(horizonY + 4) {
-            let t = Double(y - (horizonY - 14)) / 18
-            for x in 0..<w { c.dither(x, y, fog, t) }
+        c.fillCircle(sx, sy, 6.5, a.sunDisk)
+
+        // Clouds: long flat streaks, warm tops, lavender bellies.
+        for _ in 0..<16 {
+            let cx = rng.range(0, Double(w)), cy = rng.range(Double(h) * 0.18, Double(h) * 0.44)
+            let len = rng.range(40, 130), th = rng.range(3, 7)
+            drawCloud(c, cx: cx, cy: cy, length: len, thickness: th, seed: rng.unit() * 10,
+                      lit: RGB(255, 246, 236), shade: RGB(190, 196, 230), sunU: sunU)
+        }
+
+        // Three ridges of mountains: far and hazy, then nearer and bluer, then a
+        // forested foothill line right on the horizon.
+        let ranges: [(base: Double, lo: Double, hi: Double, step: (Double, Double), haze: Double, snow: Double, slope: Double)] = [
+            (Double(horizonY) + 1, 14, 34, (40, 90), 0.62, 0.55, 0.62),
+            (Double(horizonY) + 2, 6, 18, (26, 60), 0.34, 0.4, 0.7),
+        ]
+        for r in ranges {
+            var peaks: [(Double, Double)] = []
+            var x = -30.0
+            while x < Double(w) + 60 {
+                peaks.append((x, r.base - rng.range(r.lo, r.hi)))
+                x += rng.range(r.step.0, r.step.1)
+            }
+            drawRange(c, base: r.base, peaks: peaks, slope: r.slope, haze: r.haze, snowFrac: r.snow, sunU: sunU, a: a)
+        }
+        drawFoothills(c, base: Double(horizonY) + 3, rng: &rng, a: a)
+        // Haze band so everything melts into the fog right at the horizon.
+        for y in (horizonY - 6)..<(horizonY + 3) {
+            let t = Double(y - (horizonY - 6)) / 9
+            for x in 0..<w { c.dither(x, y, a.horizonHaze, t * 0.9) }
+        }
+        return c
+    }
+
+    static func drawDayMoon(_ c: PixelCanvas, cx: Double, cy: Double, r: Double) {
+        c.fillCircle(cx, cy, r, RGB(214, 226, 248), coverage: 0.7)
+        c.fillCircle(cx - r * 0.3, cy - r * 0.2, r * 0.25, RGB(190, 206, 240), coverage: 0.6)
+    }
+
+    static func drawCloud(_ c: PixelCanvas, cx: Double, cy: Double, length: Double, thickness: Double, seed: Double,
+                          lit: RGB, shade: RGB, sunU: Double) {
+        let x0 = Int(cx - length / 2), x1 = Int(cx + length / 2)
+        let towardSun = (sunU * Double(c.width) - cx) > 0
+        for xi in x0...x1 {
+            let f = (Double(xi) - cx) / (length / 2)
+            let env = max(0, 1 - f * f)
+            let top = thickness * env * (0.75 + 0.25 * sin(Double(xi) * 0.21 + seed))
+            guard top > 0.6 else { continue }
+            let x = ((xi % c.width) + c.width) % c.width
+            for dy in Int(-top)...Int(top * 0.45) {
+                let y = Int(cy) + dy
+                let d = Double(dy)
+                let cov = min(1, (top - abs(d)) / 2) * 0.8
+                let col = d < -top * 0.25 ? lit : shade
+                // Lit edge on the sun side.
+                let edge = towardSun ? f > 0.55 : f < -0.55
+                c.dither(x, y, edge && d < 0 ? lit : col, cov)
+            }
+        }
+    }
+
+    static func drawRange(_ c: PixelCanvas, base: Double, peaks: [(Double, Double)], slope: Double, haze: Double,
+                          snowFrac: Double, sunU: Double, a: Atmosphere) {
+        let lit = RGB(178, 186, 226).mix(a.horizonHaze, haze * 0.6)
+        let shade = RGB(96, 110, 176).mix(a.horizonHaze, haze * 0.7)
+        let snowLit = RGB(250, 244, 240).mix(a.horizonHaze, haze * 0.45)
+        let snowShade = RGB(150, 164, 214).mix(a.horizonHaze, haze * 0.55)
+        let sunX = sunU * Double(c.width)
+        for x in 0..<c.width {
+            let fx = Double(x)
+            var top = base
+            var nearest = peaks.first ?? (0, 0)
+            for p in peaks {
+                let t = p.1 + abs(fx - p.0) * slope * (fx < p.0 ? 1 : 1.18)
+                if t < top { top = t; nearest = p }
+            }
+            guard top < base else { continue }
+            let peakH = max(base - nearest.1, 1)
+            // The face toward the sun is lit (shortest way round the panorama).
+            var toSun = sunX - nearest.0
+            if toSun > Double(c.width) / 2 { toSun -= Double(c.width) }
+            if toSun < -Double(c.width) / 2 { toSun += Double(c.width) }
+            let litSide = (fx - nearest.0) * toSun >= 0
+            // Ridge-line gullies: streaks of shade running down the lit faces.
+            let gully = sin(fx * 0.55 + nearest.0) > 0.72
+            for y in Int(top)..<Int(base) {
+                let depth = (Double(y) - nearest.1) / peakH
+                let snowLine = snowFrac + 0.08 * sin(fx * 0.7 + nearest.0) + 0.05 * sin(fx * 1.9)
+                var col: RGB
+                if depth < snowLine {
+                    col = litSide && !gully ? snowLit : snowShade
+                } else if depth < snowLine + 0.1 && 0.5 > PixelCanvas.threshold(x, y) {
+                    col = litSide ? snowLit.mix(lit, 0.4) : snowShade
+                } else {
+                    col = litSide ? lit : shade
+                }
+                c.set(x, y, col)
+                let hz = clamp((depth - 0.45) / 0.55, 0, 1)
+                c.dither(x, y, a.horizonHaze, hz * 0.85)
+            }
+        }
+    }
+
+    /// Low forested hills right on the horizon: dark blue-green, a ragged tree line.
+    static func drawFoothills(_ c: PixelCanvas, base: Double, rng: inout SeededRandom, a: Atmosphere) {
+        let hill = RGB(70, 98, 132).mix(a.horizonHaze, 0.35)
+        let tree = RGB(46, 74, 96).mix(a.horizonHaze, 0.3)
+        let ph = rng.range(0, 6)
+        for x in 0..<c.width {
+            let fx = Double(x)
+            let hh = 5 + 3 * sin(fx * 0.031 + ph) + 2 * sin(fx * 0.087 + ph * 2)
+            let tY = base - hh
+            // Tree tips: tiny triangles.
+            let tip = (x * 7 + Int(ph * 10)) % 5 == 0 ? 2 : ((x * 3) % 4 == 1 ? 1 : 0)
+            for y in Int(tY) - tip..<Int(base) {
+                c.set(x, y, y < Int(tY) ? tree : hill)
+                c.dither(x, y, a.horizonHaze, 0.25)
+            }
+        }
+    }
+
+    /// 32x32 tiling snow grain, multiplied with the baked vertex colours of the
+    /// terrain (`texel / snowTextureMean` keeps the average brightness): groomed
+    /// corduroy ribs running down u = const, a little wind grain, and a few
+    /// single-pixel glints that sparkle as the camera moves.
+    static let snowTextureMean = 0.93
+    static func snowTexture() -> PixelCanvas {
+        let n = 32
+        let c = PixelCanvas(width: n, height: n, fill: RGB(236, 236, 236))
+        var rng = SeededRandom(seed: 0x5A0F)
+        for y in 0..<n {
+            for x in 0..<n {
+                // Corduroy: ribs every 4 px with a bright crest and a darker groove.
+                let rib = (x + (y / 11)) % 4
+                var v = 237.0
+                if rib == 0 { v = 244 } else if rib == 2 { v = 231 }
+                // Wobble so the ribs don't look ruled.
+                v += 2.5 * sin(Double(y) * 0.6 + Double(x) * 0.15)
+                v += rng.range(-2.5, 2.5)
+                let b = UInt8(clamp(v, 0, 255))
+                c.set(x, y, RGB(b, b, UInt8(clamp(v + 2, 0, 255))))
+            }
+        }
+        for _ in 0..<7 {
+            let x = Int(rng.range(0, Double(n))), y = Int(rng.range(0, Double(n)))
+            c.set(x, y, RGB(255, 255, 255))
         }
         return c
     }

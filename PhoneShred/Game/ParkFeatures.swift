@@ -492,7 +492,8 @@ enum ParkFeatures {
                 let a = SIMD3<Float>(Float(x), Float(course.baseHeight(atZ: z) + 0.03), Float(z))
                 let b = SIMD3<Float>(Float(x2), Float(course.baseHeight(atZ: z - dashLen) + 0.03), Float(z - dashLen))
                 let col = course.route(g.routeID).map { ParkLook.c($0.color) } ?? ParkLook.lineColor(g.line)
-                out.append(Dash(a: a, b: b, color: col))
+                // Dye soaked into the snow, not paint on top.
+                out.append(Dash(a: a, b: b, color: col * 0.6 + ParkLook.runSnow * 0.4))
                 _ = dashW
             }
             z -= spacing

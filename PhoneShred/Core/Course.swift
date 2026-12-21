@@ -63,10 +63,13 @@ struct Kicker {
     var sculpted = false
     var id: String = ""
     var routes: [String] = []
+    /// The direction you ride up to it from (radians). A kicker yawed off its
+    /// axis is a hip. 0 on the plain run; the trail's direction on a mountain.
+    var axisYaw: Double = 0
 
     var rampSlope: Double { height / length }
     var lipHeight: Double { baseY + height }
-    var isHip: Bool { abs(yaw) > 0.05 }
+    var isHip: Bool { abs(remainder(yaw - axisYaw, 2 * .pi)) > 0.05 }
     /// Centre of the lip.
     var lipX: Double { x + sin(yaw) * length }
     var zLip: Double { zStart - cos(yaw) * length }
@@ -255,11 +258,59 @@ struct LineGuide {
     var line: ParkLine?
     var points: [LinePoint]    // z descending
     var routeID: String = ""
+    /// The path in riding order (unsorted; on a mountain it winds and may run
+    /// level across the hill). `points` is the same, sorted by z for `x(atZ:)`.
+    var path: [LinePoint] = []
 
     init(line: ParkLine?, points: [LinePoint], routeID: String? = nil) {
         self.line = line
         self.points = points.sorted { $0.z > $1.z }
         self.routeID = routeID ?? line?.id ?? ""
+        path = points
+    }
+
+    /// Closest point on `path` (plan): arc length along it, signed offset (+ =
+    /// right of travel) and the path's heading there.
+    func project(x px: Double, z pz: Double) -> (s: Double, offset: Double, heading: Double, dist: Double) {
+        guard path.count >= 2 else { return (0, px - (path.first?.x ?? 0), 0, abs(px - (path.first?.x ?? 0))) }
+        var best = Double.greatestFiniteMagnitude, bs = 0.0, bo = 0.0, bh = 0.0, acc = 0.0
+        for i in 0..<(path.count - 1) {
+            let a = path[i], b = path[i + 1]
+            let ex = b.x - a.x, ez = b.z - a.z
+            let l2 = ex * ex + ez * ez, l = sqrt(l2)
+            let u = l2 > 1e-12 ? clamp(((px - a.x) * ex + (pz - a.z) * ez) / l2, 0, 1) : 0
+            let d = hypot(px - (a.x + ex * u), pz - (a.z + ez * u))
+            if d < best {
+                best = d
+                bs = acc + l * u
+                bo = l > 1e-9 ? ((px - a.x) * (-ez) + (pz - a.z) * ex) / l : 0
+                bh = atan2(ex, -ez)
+            }
+            acc += l
+        }
+        return (bs, bo, bh, best)
+    }
+
+    /// Point at arc length s along `path` (clamped).
+    func point(at s: Double) -> LinePoint {
+        guard path.count >= 2 else { return path.first ?? LinePoint(x: 0, z: 0) }
+        var acc = 0.0
+        for i in 0..<(path.count - 1) {
+            let a = path[i], b = path[i + 1]
+            let l = hypot(b.x - a.x, b.z - a.z)
+            if acc + l >= s || i == path.count - 2 {
+                let u = l > 1e-9 ? clamp((s - acc) / l, 0, 1) : 0
+                return LinePoint(x: a.x + (b.x - a.x) * u, z: a.z + (b.z - a.z) * u)
+            }
+            acc += l
+        }
+        return path[path.count - 1]
+    }
+
+    var length: Double {
+        var acc = 0.0
+        for i in 0..<max(0, path.count - 1) { acc += hypot(path[i + 1].x - path[i].x, path[i + 1].z - path[i].z) }
+        return acc
     }
 
     func x(atZ z: Double) -> Double {
@@ -298,6 +349,23 @@ struct FeatureLine: Equatable {
     var terrain: TerrainKind? = nil
     /// Footprint (plan bounding box).
     var minX = 0.0, maxX = 0.0, minZ = 0.0, maxZ = 0.0
+    /// Direction you ride into it (radians, 0 = -z). Always 0 on the plain run
+    /// (features are lined up by z there); the feature's own axis on a mountain.
+    var axisYaw = 0.0
+    /// Mountains: the trail it sits on (index into `Course.trails`), and where:
+    /// arc length of its entry and exit, offset across at the entry.
+    var trail: Int? = nil
+    var trailStart = 0.0
+    var trailEnd = 0.0
+    var trailOffset = 0.0
+
+    /// Distance ahead (along its axis) and across (+ = right) from (px, pz) to
+    /// the entry point (x, zStart).
+    func entryLocal(x px: Double, z pz: Double) -> (ahead: Double, lateral: Double) {
+        let sn = sin(axisYaw), cs = cos(axisYaw)
+        let dx = px - x, dz = pz - zStart
+        return (-(dx * sn - dz * cs), dx * cs + dz * sn)
+    }
 
     func contains(x px: Double, z pz: Double, margin: Double = 0) -> Bool {
         px >= minX - margin && px <= maxX + margin && pz >= minZ - margin && pz <= maxZ + margin
@@ -340,6 +408,8 @@ struct Course {
     var props: [Prop]
     /// Everything worth lining up for (and respawning before).
     private(set) var featureLines: [FeatureLine] = []
+    /// The mountain under the park (natural terrain + trails), nil on a plain run.
+    private(set) var mountain: MountainField?
 
     private var grid: SpatialGrid
     private var railGrid: SpatialGrid
@@ -353,7 +423,8 @@ struct Course {
 
     init(name: String = "Classic", slopeAngle: Double = rad(15), halfWidth: Double = 16, startZ: Double = 0,
          finishZ: Double = -380, kickers: [Kicker], rails: [Rail], mounds: [Mound] = [], shapes: [TerrainShape] = [],
-         pitch: [PitchKnot] = [], guides: [LineGuide] = [], routes: [Route] = [], props: [Prop] = []) {
+         pitch: [PitchKnot] = [], guides: [LineGuide] = [], routes: [Route] = [], props: [Prop] = [],
+         mountain: MountainField? = nil) {
         self.name = name
         self.slopeAngle = slopeAngle
         self.halfWidth = halfWidth
@@ -367,6 +438,7 @@ struct Course {
         self.guides = guides
         self.routes = routes
         self.props = props
+        self.mountain = mountain
         var boxes: [(minX: Double, maxX: Double, minZ: Double, maxZ: Double)] = []
         var ids: [Int] = []
         for (i, m) in mounds.enumerated() { boxes.append((m.minX, m.maxX, m.minZ, m.maxZ)); ids.append(Course.kMound * Course.tag + i) }
@@ -413,6 +485,81 @@ struct Course {
     /// Normal of the base surface alone (no shapes).
     func baseNormal(atZ z: Double) -> Vec3 { Vec3(0, 1, -baseSlope(atZ: z)).normalized }
 
+    // MARK: Natural surface (pitch profile + mountain)
+
+    /// True when the park sits on a mountain (winding trails, natural terrain).
+    var hasMountain: Bool { mountain != nil }
+    /// The mountain's trails (empty on a plain run).
+    var trails: [Trail] { mountain?.trails ?? [] }
+
+    /// Height of the snow before any feature: the pitch profile plus, on a
+    /// mountain, the natural terrain, groomed trails and feature pads. Features
+    /// sit on this. Equals `baseHeight(atZ:)` on a plain run.
+    @inline(__always) func naturalHeight(x: Double, z: Double) -> Double {
+        guard let m = mountain else { return pitch.height(atZ: z) }
+        return pitch.height(atZ: z) + m.macro(x: x, z: z).h
+    }
+
+    /// Gradient (dh/dx, dh/dz) of the natural surface. (0, baseSlope) on a plain run.
+    @inline(__always) func naturalGradient(x: Double, z: Double) -> (hx: Double, hz: Double) {
+        guard let m = mountain else { return (0, pitch.slope(atZ: z)) }
+        let e = m.macro(x: x, z: z)
+        return (e.hx, pitch.slope(atZ: z) + e.hz)
+    }
+
+    /// Normal of the natural surface (features left out). `baseNormal` on a plain run.
+    func naturalNormal(x: Double, z: Double) -> Vec3 {
+        guard mountain != nil else { return baseNormal(atZ: z) }
+        let g = naturalGradient(x: x, z: z)
+        return Vec3(-g.hx, 1, -g.hz).normalized
+    }
+
+    /// 0...1: how groomed the snow is (1 on a trail, 0 off-piste). 1 everywhere on a plain run.
+    func groomed(x: Double, z: Double) -> Double { mountain?.groomed(x: x, z: z) ?? 1 }
+
+    /// Plan heading of the natural fall line at (x, z) (radians, 0 = -z, + =
+    /// toward +x) and how steep it is (world slope, rise / run). On a plain run
+    /// it's always 0. Features are left out.
+    func fallLine(x: Double, z: Double) -> (heading: Double, slope: Double) {
+        let g = naturalGradient(x: x, z: z)
+        let ca = cos(slopeAngle), sa = sin(slopeAngle)
+        // World elevation E = y cos(a) + z sin(a); steepest descent = -grad E.
+        let ex = g.hx * ca, ez = g.hz * ca + sa
+        let n = hypot(ex, ez)
+        guard n > 1e-9 else { return (0, 0) }
+        return (atan2(-ex, ez), n)
+    }
+
+    /// Trails near (x, z) (empty on a plain run or off every trail's reach).
+    func trailSamples(x: Double, z: Double) -> [TrailSample] { mountain?.samples(x: x, z: z) ?? [] }
+
+    func trail(id: String) -> Trail? { trails.first { $0.id == id } }
+
+    /// What "level phone" means at (x, z): the direction to ride.
+    ///  * On (or near) a trail: the trail's direction, looking `lookahead` metres
+    ///    down it (so a level phone follows a bend). Where trails overlap (a
+    ///    split) the one best lined up with `heading` wins, `current` is sticky.
+    ///  * Off-piste: the natural fall line, blended in as you leave a trail.
+    ///  * Plain run: 0 (straight down), always.
+    func travelReference(x: Double, z: Double, heading: Double, current: Int? = nil,
+                         lookahead: Double = 6) -> (heading: Double, trail: Int?, sample: TrailSample?) {
+        guard mountain != nil else { return (0, nil, nil) }
+        let fl = fallLine(x: x, z: z)
+        var best: TrailSample?
+        var bestScore = 0.0
+        for t in trailSamples(x: x, z: z) {
+            let a = cos(remainder(heading - t.heading, 2 * .pi))
+            let score = t.membership * (0.55 + 0.45 * max(a, -0.6)) * (t.trail == current ? 1.35 : 1)
+            if score > bestScore { bestScore = score; best = t }
+        }
+        let fall = fl.slope > 0.02 ? fl.heading : heading
+        guard let b = best else { return (fall, nil, nil) }
+        let tr = trails[b.trail]
+        let ahead = tr.heading(at: b.s + lookahead)
+        let h = fall + remainder(ahead - fall, 2 * .pi) * b.membership
+        return (h, b.membership > 0.35 ? b.trail : nil, b)
+    }
+
     // MARK: Heights
 
     /// Terrain (mounds + shapes) above the base surface, no kickers.
@@ -445,11 +592,11 @@ struct Course {
         return max(h, kick)
     }
 
-    /// Height of the snow (base surface + terrain, no kicker ramps).
-    func terrainHeight(x: Double, z: Double) -> Double { baseHeight(atZ: z) + terrainRelHeight(x: x, z: z) }
+    /// Height of the snow (natural surface + terrain, no kicker ramps).
+    func terrainHeight(x: Double, z: Double) -> Double { naturalHeight(x: x, z: z) + terrainRelHeight(x: x, z: z) }
 
-    /// Height of the riding surface: base + terrain + kicker ramps.
-    func groundHeight(x: Double, z: Double) -> Double { baseHeight(atZ: z) + relHeight(x: x, z: z) }
+    /// Height of the riding surface: natural surface + terrain + kicker ramps.
+    func groundHeight(x: Double, z: Double) -> Double { naturalHeight(x: x, z: z) + relHeight(x: x, z: z) }
 
     /// Full surface sample: height, exact gradient (analytic for shapes and the
     /// base; 12 cm central difference where legacy mounds / kickers are), normal.
@@ -492,9 +639,11 @@ struct Course {
             gx = (relHeight(x: x + e, z: z) - relHeight(x: x - e, z: z)) / (2 * e)
             gz = (relHeight(x: x, z: z + e) - relHeight(x: x, z: z - e)) / (2 * e)
         }
-        gz += baseSlope(atZ: z)
+        let ng = naturalGradient(x: x, z: z)
+        gx += ng.hx
+        gz += ng.hz
         let n = Vec3(-gx, 1, -gz).normalized
-        return SurfacePoint(height: baseHeight(atZ: z) + rel, hx: gx, hz: gz, normal: n,
+        return SurfacePoint(height: naturalHeight(x: x, z: z) + rel, hx: gx, hz: gz, normal: n,
                             steepness: acos(clamp(n.y, -1, 1)), kicker: kickIdx, shape: shapeIdx, legacy: legacy)
     }
 
@@ -527,8 +676,9 @@ struct Course {
     func surfaceNormal(x: Double, z: Double, eps: Double = 0.12) -> Vec3 {
         let s = surface(x: x, z: z)
         guard s.legacy, abs(eps - 0.12) > 1e-9 else { return s.normal }
-        let hx = (relHeight(x: x + eps, z: z) - relHeight(x: x - eps, z: z)) / (2 * eps)
-        let hz = (relHeight(x: x, z: z + eps) - relHeight(x: x, z: z - eps)) / (2 * eps) + baseSlope(atZ: z)
+        let ng = naturalGradient(x: x, z: z)
+        let hx = (relHeight(x: x + eps, z: z) - relHeight(x: x - eps, z: z)) / (2 * eps) + ng.hx
+        let hz = (relHeight(x: x, z: z + eps) - relHeight(x: x, z: z - eps)) / (2 * eps) + ng.hz
         return Vec3(-hx, 1, -hz).normalized
     }
 
@@ -610,8 +760,8 @@ struct Course {
         return pow(over, 1.4) * 0.45
     }
 
-    /// Bank height including the base surface at z (use this for props).
-    func bankHeight(x: Double, z: Double) -> Double { baseHeight(atZ: z) + bankHeight(x: x) }
+    /// Bank height including the natural surface (use this for props).
+    func bankHeight(x: Double, z: Double) -> Double { naturalHeight(x: x, z: z) + bankHeight(x: x) }
 
     /// Grades a touchdown point against the graded landings.
     func landingSpot(x: Double, z: Double) -> (spot: LandingSpot, mound: Int?) {
@@ -669,7 +819,59 @@ struct Course {
                                    name: s.name, entrySpeed: s.entrySpeed, source: .shape, id: s.id, routes: s.routes,
                                    terrain: s.kind, minX: s.minX, maxX: s.maxX, minZ: s.minZ, maxZ: s.maxZ))
         }
+        if mountain != nil { attachToTrails(&out) }
         featureLines = out
+    }
+
+    /// Mountains: every feature's riding axis, and the trail it sits on (entry /
+    /// exit arc length along it).
+    private func attachToTrails(_ out: inout [FeatureLine]) {
+        for k in out.indices {
+            var f = out[k]
+            var exit: (x: Double, z: Double)
+            switch f.source {
+            case .kicker:
+                let kk = kickers[f.index]
+                f.axisYaw = kk.axisYaw
+                // The table family's landing belongs to the jump.
+                var len = kk.length
+                if kk.sculpted, let m = mounds.first(where: { !kk.id.isEmpty && $0.id == kk.id.split(separator: ".").first.map(String.init) }) {
+                    len = max(len, m.sRange.hi - m.local(x: kk.x, z: kk.zStart).s)
+                } else {
+                    len += 22
+                }
+                exit = (kk.x + sin(kk.yaw) * len, kk.zStart - cos(kk.yaw) * len)
+            case .rail:
+                let r = rails[f.index]
+                f.axisYaw = r.heading(at: 0)
+                exit = (r.end.x, r.end.z)
+            case .mound:
+                let m = mounds[f.index]
+                f.axisYaw = m.yaw
+                let p = m.point(s: m.sRange.hi, t: 0)
+                exit = (p.x, p.z)
+            case .shape:
+                let sh = shapes[f.index]
+                f.axisYaw = sh.yaw
+                let p = sh.point(s: sh.localBounds.sHi, t: 0)
+                exit = (p.x, p.z)
+            }
+            // The trail under the entry (best lined up with the feature's axis).
+            var best: TrailSample?
+            var bestScore = 0.0
+            for t in trailSamples(x: f.x, z: f.zStart) {
+                let a = cos(remainder(f.axisYaw - t.heading, 2 * .pi))
+                let sc = t.membership * (0.5 + 0.5 * a)
+                if sc > bestScore { bestScore = sc; best = t }
+            }
+            if let b = best, let ex = trails[b.trail].project(x: exit.x, z: exit.z) {
+                f.trail = b.trail
+                f.trailStart = b.s
+                f.trailEnd = max(b.s, ex.s)
+                f.trailOffset = b.offset
+            }
+            out[k] = f
+        }
     }
 
     /// Nearest feature whose start is between `minAhead` and `maxAhead` metres
@@ -704,6 +906,7 @@ struct Course {
     /// Plain snow you can be dropped onto: no shape / mound / kicker under you,
     /// no rail close by, inside the run, not steep.
     func isClearSpot(x: Double, z: Double) -> Bool {
+        if mountain != nil { return isClearSpot(x: x, z: z, heading: travelReference(x: x, z: z, heading: 0).heading) }
         guard abs(x) < halfWidth - 2, z <= startZ else { return false }
         for dz in [-3.0, 0, 3] {
             for dx in [-1.5, 0, 1.5] {
@@ -721,9 +924,108 @@ struct Course {
         return true
     }
 
+    /// Mountains: clear snow at (x, z) for a rider heading `heading`: the same
+    /// tests as on the plain run on a 3 x 3 grid (±1.5 m across, ±3 m along the
+    /// heading), plus groomed snow that isn't a steep bank.
+    func isClearSpot(x: Double, z: Double, heading h: Double) -> Bool {
+        guard abs(x) < halfWidth - 2, z <= startZ + 40, z >= finishZ else { return false }
+        let fx = sin(h), fz = -cos(h), rx = cos(h), rz = sin(h)
+        let nn = naturalNormal(x: x, z: z)
+        for a in [-3.0, 0, 3] {
+            for c in [-1.5, 0, 1.5] {
+                let px = x + fx * a + rx * c, pz = z + fz * a + rz * c
+                if kickerIndex(atX: px, z: pz) != nil { return false }
+                if abs(relHeight(x: px, z: pz)) > 2.5 { return false }
+                let g = terrainGradient(x: px, z: pz)
+                if hypot(g.hx, g.hz) > 0.1 { return false }
+                for i in shapes(atX: px, z: pz) where abs(shapes[i].height(x: px, z: pz)) > 0.05 { return false }
+                if groomed(x: px, z: pz) < 0.9 { return false }
+                // No steep bank (relative to the frame) or a sudden change of slope.
+                if naturalNormal(x: px, z: pz).dot(nn) < cos(rad(6)) { return false }
+            }
+        }
+        for ri in rails(nearX: x, z: z, radius: 3) where rails[ri].closestPlan(x: x, z: z).dist < 2.5 { return false }
+        return true
+    }
+
+    /// A respawn: where, how fast and which way (down the trail).
+    struct Respawn {
+        var x: Double
+        var z: Double
+        var speed: Double
+        var heading: Double
+    }
+
+    /// Where to put you after a bail at (x, z), and which way to face. On a
+    /// mountain this walks back up the trail (arc length, not z) before the
+    /// feature you stacked on and faces you down the trail; on a plain run it's
+    /// `respawnPoint` facing straight downhill.
+    func respawn(bailX x: Double, z: Double, last: FeatureLine?, heading: Double = 0) -> Respawn {
+        guard let m = mountain else {
+            let p = respawnPoint(bailX: x, z: z, last: last)
+            return Respawn(x: p.x, z: p.z, speed: p.speed, heading: 0)
+        }
+        // The trail you went down on.
+        let ref = travelReference(x: x, z: z, heading: heading, current: last?.trail)
+        let ti = last?.trail ?? ref.trail ?? ref.sample?.trail
+        guard let trailIndex = ti else {
+            // Off every trail: back to the nearest one, or straight uphill.
+            let p = clearSpot(x: x, z: min(startZ, z + 30), route: nil)
+            return Respawn(x: p.x, z: p.z, speed: 13, heading: fallLine(x: p.x, z: p.z).heading)
+        }
+        let t = m.trails[trailIndex]
+        let here = t.project(x: x, z: z)
+        let sBail = here?.s ?? 0
+        var target: FeatureLine?
+        if let f = last, f.trail == trailIndex, sBail >= f.trailStart - 2, sBail <= f.trailEnd + 90 {
+            target = f
+            let later = featureLines.filter { g in
+                g.trail == trailIndex && g.trailStart > f.trailStart + 1 && g.trailStart <= sBail + 2 && sBail <= g.trailEnd + 3
+                    && abs(g.trailOffset - (here?.offset ?? 0)) < g.halfWidth + 2
+            }
+            if let g = later.max(by: { $0.trailStart < $1.trailStart }) { target = g }
+        } else {
+            let off = here?.offset ?? 0
+            target = featureLines
+                .filter { $0.trail == trailIndex && $0.trailStart <= sBail + 2 && sBail - $0.trailStart < 120 }
+                .min { a, b in (sBail - a.trailStart) + 2 * abs(off - a.trailOffset) < (sBail - b.trailStart) + 2 * abs(off - b.trailOffset) }
+        }
+        let hw = t.halfWidth(at: sBail)
+        var s0: Double
+        var off: Double
+        var speed = 13.0
+        if let f = target {
+            s0 = f.trailStart - Course.respawnRunIn
+            off = f.trailOffset
+            speed = max(13, f.entrySpeed - 0.5)
+        } else {
+            s0 = sBail - 30
+            off = clamp(here?.offset ?? 0, -hw + 3, hw - 3)
+        }
+        // Walk back up the trail (and across it) to clear snow.
+        var s = s0
+        while s > -40 {
+            let sc = max(0, s)
+            let h = t.heading(at: sc)
+            let w = t.halfWidth(at: sc)
+            for o in [off, 0, off - 4, off + 4, off - 8, off + 8] where abs(o) < w - 2 {
+                let p = t.point(at: sc, offset: o)
+                if isClearSpot(x: p.x, z: p.z, heading: h) { return Respawn(x: p.x, z: p.z, speed: speed, heading: h) }
+            }
+            if sc <= 0 { break }
+            s -= 4
+        }
+        let p = t.point(at: max(0, s0))
+        return Respawn(x: p.x, z: p.z, speed: speed, heading: t.heading(at: max(0, s0)))
+    }
+
     /// Where to put you after a bail at (x, z). `last` is the feature you were on
     /// (launched off / grinding / riding) when it went wrong, if any.
     func respawnPoint(bailX x: Double, z: Double, last: FeatureLine?) -> (x: Double, z: Double, speed: Double) {
+        if mountain != nil {
+            let r = respawn(bailX: x, z: z, last: last)
+            return (r.x, r.z, r.speed)
+        }
         var target: FeatureLine?
         // The feature you were on, as long as the bail happened on it or in its
         // landing / runout (not 300 m later in open snow).
@@ -808,7 +1110,17 @@ struct Course {
     func suggestedSpacing(x: Double, z: Double, coarse: Double = 1.5) -> Double {
         var s = coarse
         for i in shapes(atX: x, z: z) { s = min(s, shapes[i].detail) }
-        for id in grid.items(x: x, z: z) where gridIDs[id] / Course.tag == Course.kMound { s = min(s, 1.0) }
+        for id in grid.items(x: x, z: z) where gridIDs[id] / Course.tag == Course.kMound {
+            // Yawed mounds (tables on a winding trail) get no axis-aligned key lines.
+            let m = mounds[gridIDs[id] % Course.tag]
+            let aligned = abs(sin(m.yaw)) < 0.01 || abs(cos(m.yaw)) < 0.01
+            s = min(s, aligned ? 1.0 : 0.5)
+        }
+        if let m = mountain {
+            // Trail banks: the groomed / natural blend curves the snow.
+            let g = m.groomed(x: x, z: z)
+            if g > 0.02 && g < 0.98 { s = min(s, max(0.75, m.grid.cell * 0.75)) }
+        }
         return s
     }
 
@@ -862,6 +1174,10 @@ struct Course {
         var h: [[Double]] = []
         h.reserveCapacity(zs.count)
         for z in zs {
+            if mountain != nil {
+                h.append(xs.map { naturalHeight(x: $0, z: z) + (terrainOnly ? terrainRelHeight(x: $0, z: z) : relHeight(x: $0, z: z)) })
+                continue
+            }
             let b = baseHeight(atZ: z)
             h.append(xs.map { b + (terrainOnly ? terrainRelHeight(x: $0, z: z) : relHeight(x: $0, z: z)) })
         }
@@ -919,7 +1235,8 @@ struct ParkBuilder {
     /// Tabletop: sculpted ramp, a long deck a touch below the lip, the knuckle, a
     /// landing and a runout.
     mutating func table(_ name: String, line: ParkLine?, x: Double, zStart: Double, ramp: Double, lip: Double,
-                        width: Double, deck: Double, drop: Double, speed: Double, id: String = "", routes: [String] = []) {
+                        width: Double, deck: Double, drop: Double, speed: Double, id: String = "", routes: [String] = [],
+                        yaw: Double = 0) {
         let k0 = kickers.count, m0 = mounds.count
         let deckH = lip - 0.35
         let knuckle = ramp + deck
@@ -928,9 +1245,9 @@ struct ParkBuilder {
             ProfilePoint(s: knuckle, h: deckH),
         ]
         let bottom = ParkBuilder.addLanding(&profile, knuckle: knuckle, knuckleH: deckH, drop: drop)
-        kickers.append(Kicker(x: x, zStart: zStart, length: ramp, width: width, height: lip, name: name, line: line,
-                              entrySpeed: speed, sculpted: true))
-        mounds.append(Mound(kind: .table, name: name, line: line, x: x, z: zStart, halfWidth: width / 2,
+        kickers.append(Kicker(x: x, zStart: zStart, length: ramp, width: width, height: lip, yaw: yaw, name: name, line: line,
+                              entrySpeed: speed, sculpted: true, axisYaw: yaw))
+        mounds.append(Mound(kind: .table, name: name, line: line, x: x, z: zStart, yaw: yaw, halfWidth: width / 2,
                             skirt: ParkBuilder.skirt(forDig: drop - deckH),
                             profile: profile, deckStartS: ramp + 0.05, knuckleS: knuckle, landingEndS: bottom,
                             entrySpeed: speed))
@@ -941,7 +1258,7 @@ struct ParkBuilder {
     /// to the knuckle, landing, runout. Coming up short means hitting the face.
     mutating func gap(_ name: String, line: ParkLine?, x: Double, zStart: Double, ramp: Double, lip: Double,
                       width: Double, knuckleDist: Double, knuckleH: Double, drop: Double, speed: Double,
-                      id: String = "", routes: [String] = []) {
+                      id: String = "", routes: [String] = [], yaw: Double = 0) {
         let k0 = kickers.count, m0 = mounds.count
         let ditch = -1.2
         let knuckle = ramp + knuckleDist
@@ -953,9 +1270,9 @@ struct ParkBuilder {
             ProfilePoint(s: faceTop, h: knuckleH), ProfilePoint(s: knuckle, h: knuckleH),
         ]
         let bottom = ParkBuilder.addLanding(&profile, knuckle: knuckle, knuckleH: knuckleH, drop: drop)
-        kickers.append(Kicker(x: x, zStart: zStart, length: ramp, width: width, height: lip, name: name, line: line,
-                              entrySpeed: speed, sculpted: true))
-        mounds.append(Mound(kind: .gap, name: name, line: line, x: x, z: zStart, halfWidth: width / 2,
+        kickers.append(Kicker(x: x, zStart: zStart, length: ramp, width: width, height: lip, yaw: yaw, name: name, line: line,
+                              entrySpeed: speed, sculpted: true, axisYaw: yaw))
+        mounds.append(Mound(kind: .gap, name: name, line: line, x: x, z: zStart, yaw: yaw, halfWidth: width / 2,
                             skirt: ParkBuilder.skirt(forDig: drop - knuckleH),
                             profile: profile, deckStartS: faceTop, knuckleS: knuckle, landingEndS: bottom,
                             entrySpeed: speed))
@@ -968,7 +1285,7 @@ struct ParkBuilder {
                              ramp1: Double, lip1: Double, faceDist: Double, deckH: Double, deckLen: Double,
                              ramp2: Double, lip2: Double, knuckleDist: Double, drop: Double,
                              speed1: Double, speed2: Double, names: (String, String) = ("Step-Up", "Step-Down"),
-                             id: String = "", routes: [String] = []) {
+                             id: String = "", routes: [String] = [], yaw: Double = 0) {
         let k0 = kickers.count, m0 = mounds.count
         let faceTop = ramp1 + faceDist
         let faceLen = deckH / 1.4
@@ -983,11 +1300,12 @@ struct ParkBuilder {
             ProfilePoint(s: lip2S + 0.05, h: knuckleH), ProfilePoint(s: knuckle, h: knuckleH),
         ]
         let bottom = ParkBuilder.addLanding(&profile, knuckle: knuckle, knuckleH: knuckleH, drop: drop)
-        kickers.append(Kicker(x: x, zStart: zStart, length: ramp1, width: width, height: lip1, name: names.0,
-                              line: line, entrySpeed: speed1, sculpted: true))
-        kickers.append(Kicker(x: x, zStart: zStart - deckEnd, length: ramp2, width: width, height: lip2,
-                              baseY: deckH, name: names.1, line: line, entrySpeed: speed2, sculpted: true))
-        mounds.append(Mound(kind: .stepUp, name: names.0, line: line, x: x, z: zStart, halfWidth: width / 2,
+        kickers.append(Kicker(x: x, zStart: zStart, length: ramp1, width: width, height: lip1, yaw: yaw, name: names.0,
+                              line: line, entrySpeed: speed1, sculpted: true, axisYaw: yaw))
+        kickers.append(Kicker(x: x + sin(yaw) * deckEnd, zStart: zStart - cos(yaw) * deckEnd, length: ramp2, width: width,
+                              height: lip2, yaw: yaw, baseY: deckH, name: names.1, line: line, entrySpeed: speed2,
+                              sculpted: true, axisYaw: yaw))
+        mounds.append(Mound(kind: .stepUp, name: names.0, line: line, x: x, z: zStart, yaw: yaw, halfWidth: width / 2,
                             skirt: ParkBuilder.skirt(forDig: drop - knuckleH), profile: profile, deckStartS: lip2S + 0.05, knuckleS: knuckle,
                             landingEndS: bottom, entrySpeed: speed1))
         tag(id, routes, kickersFrom: k0, moundsFrom: m0)
@@ -998,7 +1316,8 @@ struct ParkBuilder {
     /// gentle ramp) launching onto a landing that drops back to the run.
     mutating func stepDown(_ name: String, line: ParkLine?, x: Double, zStart: Double, width: Double,
                            rampUp: Double, deckH: Double, deckLen: Double, ramp: Double, lip: Double,
-                           knuckleDist: Double, drop: Double, speed: Double, id: String = "", routes: [String] = []) {
+                           knuckleDist: Double, drop: Double, speed: Double, id: String = "", routes: [String] = [],
+                           yaw: Double = 0) {
         let k0 = kickers.count, m0 = mounds.count
         let deckStart = rampUp
         let deckEnd = deckStart + deckLen
@@ -1011,9 +1330,10 @@ struct ParkBuilder {
             ProfilePoint(s: knuckle, h: knuckleH),
         ]
         let bottom = ParkBuilder.addLanding(&profile, knuckle: knuckle, knuckleH: knuckleH, drop: drop)
-        kickers.append(Kicker(x: x, zStart: zStart - deckEnd, length: ramp, width: width, height: lip,
-                              baseY: deckH, name: name, line: line, entrySpeed: speed, sculpted: true))
-        mounds.append(Mound(kind: .stepUp, name: name, line: line, x: x, z: zStart, halfWidth: width / 2,
+        kickers.append(Kicker(x: x + sin(yaw) * deckEnd, zStart: zStart - cos(yaw) * deckEnd, length: ramp, width: width,
+                              height: lip, yaw: yaw, baseY: deckH, name: name, line: line, entrySpeed: speed, sculpted: true,
+                              axisYaw: yaw))
+        mounds.append(Mound(kind: .stepUp, name: name, line: line, x: x, z: zStart, yaw: yaw, halfWidth: width / 2,
                             skirt: ParkBuilder.skirt(forDig: drop - knuckleH), profile: profile,
                             deckStartS: lipS + 0.05, knuckleS: knuckle, landingEndS: bottom, entrySpeed: speed))
         tag(id, routes, kickersFrom: k0, moundsFrom: m0)
@@ -1021,16 +1341,18 @@ struct ParkBuilder {
 
     /// Hip / side hit: a short angled kicker that throws you sideways.
     mutating func hip(_ name: String, line: ParkLine?, x: Double, zStart: Double, yaw: Double, ramp: Double,
-                      lip: Double, width: Double, speed: Double, id: String = "", routes: [String] = []) {
+                      lip: Double, width: Double, speed: Double, id: String = "", routes: [String] = [],
+                      axisYaw: Double = 0) {
         kickers.append(Kicker(x: x, zStart: zStart, length: ramp, width: width, height: lip, yaw: yaw, name: name,
-                              line: line, entrySpeed: speed, id: id, routes: routes))
+                              line: line, entrySpeed: speed, id: id, routes: routes, axisYaw: axisYaw))
     }
 
     /// A free-standing kicker (straight or yawed).
     mutating func kicker(_ name: String, line: ParkLine?, x: Double, zStart: Double, yaw: Double = 0, ramp: Double,
-                         lip: Double, width: Double, speed: Double, id: String = "", routes: [String] = []) {
+                         lip: Double, width: Double, speed: Double, id: String = "", routes: [String] = [],
+                         axisYaw: Double = 0) {
         kickers.append(Kicker(x: x, zStart: zStart, length: ramp, width: width, height: lip, yaw: yaw, name: name,
-                              line: line, entrySpeed: speed, id: id, routes: routes))
+                              line: line, entrySpeed: speed, id: id, routes: routes, axisYaw: axisYaw))
     }
 
     mutating func rollers(_ name: String, line: ParkLine?, x: Double, zStart: Double, count: Int, amplitude: Double,

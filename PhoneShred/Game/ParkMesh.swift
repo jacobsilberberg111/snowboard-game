@@ -12,7 +12,11 @@ import UIKit
 struct ParkMesh {
     private(set) var pos: [Float] = []
     private(set) var nrm: [Float] = []
+    /// rgba per vertex. While building, rgb is the albedo and a the ambient
+    /// occlusion (1 = open); `bake` turns them into the lit colour (a = 1).
     private(set) var col: [Float] = []
+    /// Texture coordinates (only meshes built with `triUV`, i.e. the snow).
+    private(set) var uv: [Float] = []
 
     var isEmpty: Bool { pos.isEmpty }
     var vertexCount: Int { pos.count / 3 }
@@ -24,10 +28,53 @@ struct ParkMesh {
         col.reserveCapacity(col.count + n * 12)
     }
 
-    @inline(__always) private mutating func push(_ v: SIMD3<Float>, _ n: SIMD3<Float>, _ c: SIMD3<Float>) {
+    @inline(__always) private mutating func push(_ v: SIMD3<Float>, _ n: SIMD3<Float>, _ c: SIMD3<Float>, _ ao: Float = 1) {
         pos.append(v.x); pos.append(v.y); pos.append(v.z)
         nrm.append(n.x); nrm.append(n.y); nrm.append(n.z)
-        col.append(c.x); col.append(c.y); col.append(c.z); col.append(1)
+        col.append(c.x); col.append(c.y); col.append(c.z); col.append(ao)
+    }
+
+    @inline(__always) private mutating func pushUV(_ t: SIMD2<Float>) {
+        uv.append(t.x); uv.append(t.y)
+    }
+
+    /// Triangle with per-vertex colours and occlusion and texture coordinates
+    /// (winding fixed up to face `n`, like `tri`).
+    mutating func triUV(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>, normal n: SIMD3<Float>,
+                        colors ca: SIMD3<Float>, _ cb: SIMD3<Float>, _ cc: SIMD3<Float>,
+                        ao oa: Float, _ ob: Float, _ oc: Float,
+                        uv ta: SIMD2<Float>, _ tb: SIMD2<Float>, _ tc: SIMD2<Float>) {
+        let e1: SIMD3<Float> = b - a
+        let e2: SIMD3<Float> = c - a
+        let cr = simd_cross(e1, e2)
+        guard simd_length_squared(cr) > 1e-18 else { return }
+        if simd_dot(cr, n) < 0 {
+            push(a, n, ca, oa); push(c, n, cc, oc); push(b, n, cb, ob)
+            pushUV(ta); pushUV(tc); pushUV(tb)
+        } else {
+            push(a, n, ca, oa); push(b, n, cb, ob); push(c, n, cc, oc)
+            pushUV(ta); pushUV(tb); pushUV(tc)
+        }
+    }
+
+    /// Scales the occlusion of every vertex by `f(vertex)` (e.g. contact
+    /// darkening near the ground in a prop template).
+    mutating func occlude(_ f: (SIMD3<Float>) -> Float) {
+        let n = vertexCount
+        for i in 0..<n {
+            let p = SIMD3<Float>(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2])
+            col[i * 4 + 3] *= f(p)
+        }
+    }
+
+    /// Raw access for in-place passes (`bake`).
+    mutating func withRawBuffers(_ body: (UnsafeBufferPointer<Float>, UnsafeBufferPointer<Float>,
+                                          UnsafeMutableBufferPointer<Float>) -> Void) {
+        pos.withUnsafeBufferPointer { p in
+            nrm.withUnsafeBufferPointer { n in
+                col.withUnsafeMutableBufferPointer { c in body(p, n, c) }
+            }
+        }
     }
 
     /// Adds a triangle with an explicit face normal; winding is fixed up to match it
@@ -241,6 +288,7 @@ struct ParkMesh {
         pos.append(contentsOf: o.pos)
         nrm.append(contentsOf: o.nrm)
         col.append(contentsOf: o.col)
+        uv.append(contentsOf: o.uv)
     }
 
     /// Appends a template placed by `f`, uniformly scaled. `tintA` / `tintB`
@@ -264,7 +312,7 @@ struct ParkMesh {
                 if let ta = tintA, b == r { r = ta.x * b; g = ta.y * b; b = ta.z * b }
                 else if let tb = tintB, abs(b - r * 0.5) < 1e-5 { let k = r; r = tb.x * k; g = tb.y * k; b = tb.z * k }
             }
-            col.append(r); col.append(g); col.append(b); col.append(1)
+            col.append(r); col.append(g); col.append(b); col.append(t.col[i * 4 + 3])
         }
     }
 
@@ -280,13 +328,20 @@ struct ParkMesh {
                                      componentsPerVector: 3, bytesPerComponent: fs, dataOffset: 0, dataStride: fs * 3)
         let cSrc = SCNGeometrySource(data: cData, semantic: .color, vectorCount: n, usesFloatComponents: true,
                                      componentsPerVector: 4, bytesPerComponent: fs, dataOffset: 0, dataStride: fs * 4)
+        var sources = [vSrc, nSrc, cSrc]
+        if uv.count == n * 2 {
+            let tData = uv.withUnsafeBufferPointer { Data(buffer: $0) }
+            sources.append(SCNGeometrySource(data: tData, semantic: .texcoord, vectorCount: n, usesFloatComponents: true,
+                                             componentsPerVector: 2, bytesPerComponent: fs, dataOffset: 0,
+                                             dataStride: fs * 2))
+        }
         let element: SCNGeometryElement
         if n <= Int(UInt16.max) {
             element = SCNGeometryElement(indices: (0..<UInt16(n)).map { $0 }, primitiveType: .triangles)
         } else {
             element = SCNGeometryElement(indices: (0..<UInt32(n)).map { $0 }, primitiveType: .triangles)
         }
-        let geo = SCNGeometry(sources: [vSrc, nSrc, cSrc], elements: [element])
+        let geo = SCNGeometry(sources: sources, elements: [element])
         geo.materials = [material]
         return geo
     }
@@ -330,7 +385,7 @@ struct TextMesh {
     /// `center`, `w` x `h`, front face toward local +z, `depth` apart.
     mutating func board(_ f: PropFrame, center c: SIMD3<Float>, width w: Float, height h: Float, depth d: Float,
                         uv r: SIMD4<Float>) {
-        let x = w / 2, y = h / 2, z = d / 2 + 0.012
+        let x = w / 2, y = h / 2, z = d / 2 + 0.03
         let fz = f.vector(SIMD3<Float>(0, 0, 1))
         quad(f.point(c + SIMD3<Float>(-x, y, z)), f.point(c + SIMD3<Float>(x, y, z)),
              f.point(c + SIMD3<Float>(x, -y, z)), f.point(c + SIMD3<Float>(-x, -y, z)), normal: fz, uv: r)
@@ -404,12 +459,17 @@ enum ParkLook {
     static let markerA = c(1, 0, 1)
     static let markerB = c(1, 0, 0.5)
 
-    static let runSnow = c(0.86, 0.90, 1.0)
-    static let parkSnow = c(0.93, 0.95, 1.0)
-    static let rampSnow = c(0.98, 0.98, 1.0)
-    static let bankSnow = c(0.74, 0.81, 0.97)
+    /// The park's static meshes carry baked lighting (`ParkLight`) and are drawn unlit.
+    static let bakedLighting = true
+
+    // Snow albedos: the groomed run a shade under the park features (so jumps,
+    // pipes and boxes read brighter), off-piste a touch duller, ice bluer.
+    static let runSnow = c(0.93, 0.94, 0.96)
+    static let parkSnow = c(0.98, 0.98, 0.99)
+    static let rampSnow = c(1.0, 1.0, 1.0)
+    static let bankSnow = c(0.91, 0.92, 0.96)
     static let shadeSnow = c(ArtGenerator.snowShade)
-    static let iceSnow = c(0.80, 0.88, 1.0)
+    static let iceSnow = c(0.80, 0.87, 0.98)
     static let dyeBlue = c(0.45, 0.62, 1.0)
     static let knuckleDye = c(0.30, 0.48, 0.98)
     static let copingDye = c(0.22, 0.42, 1.0)
@@ -459,11 +519,27 @@ enum ParkLook {
 
     static func lineRGB(_ line: ParkLine?) -> RGB { rgb(lineColor(line)) }
 
-    /// Lit, vertex-coloured (the colour comes from the mesh).
+    /// Vertex-coloured with the lighting already baked in (unlit at runtime).
     static func vertexLit() -> SCNMaterial {
         let m = SCNMaterial()
         m.diffuse.contents = UIColor.white
-        m.lightingModel = .lambert
+        m.lightingModel = bakedLighting ? .constant : .lambert
+        m.isDoubleSided = true
+        return m
+    }
+
+    /// The snow: baked vertex colours times a tiny tiling grain texture
+    /// (corduroy, wind ripples, glints). Nearest when close for crisp pixels,
+    /// mipmapped with distance so it settles instead of shimmering.
+    static func snowMaterial(_ grain: UIImage) -> SCNMaterial {
+        let m = SCNMaterial()
+        m.diffuse.contents = grain
+        m.diffuse.wrapS = .repeat
+        m.diffuse.wrapT = .repeat
+        m.diffuse.magnificationFilter = .nearest
+        m.diffuse.minificationFilter = .linear
+        m.diffuse.mipFilter = .linear
+        m.lightingModel = .constant
         m.isDoubleSided = true
         return m
     }

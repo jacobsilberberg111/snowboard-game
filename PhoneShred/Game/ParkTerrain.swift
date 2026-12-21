@@ -363,6 +363,47 @@ struct TerrainMesher {
         edge.filter { $0 > a + 1e-7 && $0 < b - 1e-7 }
     }
 
+    /// Ambient occlusion per grid vertex from the local curvature of the snow:
+    /// concave spots (pipe and bowl transitions, toes of walls and landings,
+    /// gully floors, the bottom of every dip) darken, open snow stays at 1.
+    /// The stencil reaches >= 0.7 m either side (grid lines where available,
+    /// direct samples past the tile edge) so fine tessellation doesn't make it noisy.
+    private func occlusion(_ xs: [Double], _ zs: [Double], _ hh: [Double]) -> [Float] {
+        let nx = xs.count, nz = zs.count
+        let reach = 0.7
+        var out = [Float](repeating: 1, count: nx * nz)
+        // Base pitch is concave / convex at pitch changes: measure relative to it.
+        for r in 0..<nz {
+            let z = zs[r]
+            var up = r - 1
+            while up >= 0 && zs[up] - z < reach { up -= 1 }
+            var dn = r + 1
+            while dn < nz && z - zs[dn] < reach { dn += 1 }
+            for k in 0..<nx {
+                let x = xs[k]
+                let h0 = hh[r * nx + k]
+                var lf = k - 1
+                while lf >= 0 && x - xs[lf] < reach { lf -= 1 }
+                var rt = k + 1
+                while rt < nx && xs[rt] - x < reach { rt += 1 }
+                let (xl, hl) = lf >= 0 ? (xs[lf], hh[r * nx + lf]) : (x - reach, h(x - reach, z))
+                let (xr, hr) = rt < nx ? (xs[rt], hh[r * nx + rt]) : (x + reach, h(x + reach, z))
+                let (zu, hu) = up >= 0 ? (zs[up], hh[up * nx + k]) : (z + reach, h(x, z + reach))
+                let (zd, hd) = dn < nz ? (zs[dn], hh[dn * nx + k]) : (z - reach, h(x, z - reach))
+                let d0 = x - xl, d1 = xr - x
+                let cxx = 2 * ((hr - h0) / d1 - (h0 - hl) / d0) / (d0 + d1)
+                let e0 = zu - z, e1 = z - zd
+                var czz = 2 * ((hu - h0) / e0 - (h0 - hd) / e1) / (e0 + e1)
+                // Remove the base pitch's own bend.
+                let b0 = course.baseHeight(atZ: zu), b1 = course.baseHeight(atZ: z), b2 = course.baseHeight(atZ: zd)
+                czz -= 2 * ((b0 - b1) / e0 - (b1 - b2) / e1) / (e0 + e1)
+                let curv = max(0, cxx) + max(0, czz)
+                out[r * nx + k] = Float(1 - min(0.5, curv * 0.9))
+            }
+        }
+        return out
+    }
+
     private func meshTile(_ i: Int, _ j: Int, _ l: Lines, top: [Double], bottom: [Double], left: [Double],
                           right: [Double], into mesh: inout ParkMesh) {
         let xs = l.xs, zs = l.zs
@@ -372,10 +413,20 @@ struct TerrainMesher {
         let dress = TerrainDress(mesher: self, minX: b.x0 - 1, maxX: b.x1 + 1, minZ: b.zBot - 1, maxZ: b.zTop + 1)
         var hh = [Double](repeating: 0, count: nx * nz)
         for r in 0..<nz { for k in 0..<nx { hh[r * nx + k] = h(xs[k], zs[r]) } }
+        let ao = occlusion(xs, zs, hh)
         @inline(__always) func P(_ k: Int, _ r: Int) -> SIMD3<Float> {
             SIMD3<Float>(Float(xs[k]), Float(hh[r * nx + k]), Float(zs[r]))
         }
         func Q(_ x: Double, _ z: Double) -> SIMD3<Float> { SIMD3<Float>(Float(x), Float(h(x, z)), Float(z)) }
+        @inline(__always) func A(_ k: Int, _ r: Int) -> Float { ao[r * nx + k] }
+        /// Occlusion anywhere in cell (k, r) (bilinear from its corners).
+        func AQ(_ k: Int, _ r: Int, _ x: Double, _ z: Double) -> Float {
+            let u = Float((x - xs[k]) / max(xs[k + 1] - xs[k], 1e-9))
+            let v = Float((zs[r] - z) / max(zs[r] - zs[r + 1], 1e-9))
+            let top = A(k, r) + (A(k + 1, r) - A(k, r)) * u
+            let bot = A(k, r + 1) + (A(k + 1, r + 1) - A(k, r + 1)) * u
+            return top + (bot - top) * v
+        }
         mesh.reserve(triangles: (nx - 1) * (nz - 1) * 2)
 
         for r in 0..<(nz - 1) {
@@ -396,26 +447,30 @@ struct TerrainMesher {
                         let hc = Float(h(cx, cz))
                         diagA = abs((p00.y + p11.y) / 2 - hc) <= abs((p10.y + p01.y) / 2 - hc)
                     }
+                    let a00 = A(k, r), a10 = A(k + 1, r), a01 = A(k, r + 1), a11 = A(k + 1, r + 1)
                     if diagA {
-                        dress.face(&mesh, p00, p10, p11, k: k, r: r, sub: 0)
-                        dress.face(&mesh, p00, p11, p01, k: k, r: r, sub: 1)
+                        dress.face(&mesh, p00, p10, p11, a00, a10, a11, k: k, r: r, sub: 0)
+                        dress.face(&mesh, p00, p11, p01, a00, a11, a01, k: k, r: r, sub: 1)
                     } else {
-                        dress.face(&mesh, p00, p10, p01, k: k, r: r, sub: 0)
-                        dress.face(&mesh, p10, p11, p01, k: k, r: r, sub: 1)
+                        dress.face(&mesh, p00, p10, p01, a00, a10, a01, k: k, r: r, sub: 0)
+                        dress.face(&mesh, p10, p11, p01, a10, a11, a01, k: k, r: r, sub: 1)
                     }
                 } else {
                     // Fan from the centre around the full boundary (corners + extras).
                     var loop: [SIMD3<Float>] = [P(k, r)]
-                    for x in eTop { loop.append(Q(x, zt)) }
-                    loop.append(P(k + 1, r))
-                    for z in eRight.reversed() { loop.append(Q(x1, z)) }
-                    loop.append(P(k + 1, r + 1))
-                    for x in eBot.reversed() { loop.append(Q(x, zb)) }
-                    loop.append(P(k, r + 1))
-                    for z in eLeft { loop.append(Q(x0, z)) }
+                    var occ: [Float] = [A(k, r)]
+                    for x in eTop { loop.append(Q(x, zt)); occ.append(AQ(k, r, x, zt)) }
+                    loop.append(P(k + 1, r)); occ.append(A(k + 1, r))
+                    for z in eRight.reversed() { loop.append(Q(x1, z)); occ.append(AQ(k, r, x1, z)) }
+                    loop.append(P(k + 1, r + 1)); occ.append(A(k + 1, r + 1))
+                    for x in eBot.reversed() { loop.append(Q(x, zb)); occ.append(AQ(k, r, x, zb)) }
+                    loop.append(P(k, r + 1)); occ.append(A(k, r + 1))
+                    for z in eLeft { loop.append(Q(x0, z)); occ.append(AQ(k, r, x0, z)) }
                     let c = Q(cx, cz)
+                    let oc = AQ(k, r, cx, cz)
                     for q in 0..<loop.count {
-                        dress.face(&mesh, c, loop[q], loop[(q + 1) % loop.count], k: k, r: r, sub: q)
+                        let q1 = (q + 1) % loop.count
+                        dress.face(&mesh, c, loop[q], loop[q1], oc, occ[q], occ[q1], k: k, r: r, sub: q)
                     }
                 }
             }
@@ -447,7 +502,11 @@ struct TerrainDress {
         }
     }
 
-    func face(_ mesh: inout ParkMesh, _ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>, k: Int, r: Int, sub: Int) {
+    /// World size of one repeat of the snow grain texture (m).
+    static let grainTile: Float = 1.2
+
+    func face(_ mesh: inout ParkMesh, _ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>,
+              _ oa: Float, _ ob: Float, _ oc: Float, k: Int, r: Int, sub: Int) {
         let e1: SIMD3<Float> = b - a
         let e2: SIMD3<Float> = c - a
         var n = simd_cross(e1, e2)
@@ -456,29 +515,44 @@ struct TerrainDress {
         n = n / l
         if n.y < 0 { n = -n }
         let ctr: SIMD3<Float> = (a + b + c) / 3
-        let col = color(x: Double(ctr.x), z: Double(ctr.z), y: Double(ctr.y), n: n, k: k, r: r, sub: sub)
-        mesh.tri(a, b, c, normal: n, color: col)
+        let cx = Double(ctr.x), cz = Double(ctr.z)
+        let col = color(x: cx, z: cz, y: Double(ctr.y), n: n, k: k, r: r, sub: sub)
+        // Grain texture: projected along the face's dominant axis; groomed
+        // corduroy runs down the fall line on the run, off-piste it turns and
+        // stretches into wind ripples.
+        let S = TerrainDress.grainTile
+        let offPiste = abs(cx) > hw + 0.5
+        func uv(_ p: SIMD3<Float>) -> SIMD2<Float> {
+            if abs(n.y) >= 0.55 {
+                return offPiste ? SIMD2<Float>(p.z / (S * 1.7), p.x / (S * 0.9)) : SIMD2<Float>(p.x / S, p.z / S)
+            }
+            return abs(n.x) >= abs(n.z) ? SIMD2<Float>(p.z / S, p.y / S) : SIMD2<Float>(p.x / S, p.y / S)
+        }
+        mesh.triUV(a, b, c, normal: n, colors: col, col, col, ao: oa, ob, oc, uv: uv(a), uv(b), uv(c))
     }
 
     private func steepShade(_ base: SIMD3<Float>, cosRel: Float, k: Float = 2.5) -> SIMD3<Float> {
-        let steep = clampf((1 - cosRel) * k, 0, 0.55)
+        // The baked sun does the real shading; this only cools steep faces a touch.
+        let steep = clampf((1 - cosRel) * k, 0, 0.55) * 0.25
         return base + (ParkLook.shadeSnow - base) * steep
     }
 
+    /// Albedo of a terrain face (the lighting is baked on top, see `ParkLight`).
     func color(x cx: Double, z cz: Double, y: Double, n: SIMD3<Float>, k: Int, r: Int, sub: Int) -> SIMD3<Float> {
-        let v = Float(ParkLook.hash(cx, cz, UInt64(sub + 1))) * 0.03
-        let jitter = SIMD3<Float>(v, v, 0)
-        let checker: Float = (k + r) % 2 == 0 ? 0.975 : 1.0
+        let v = Float(ParkLook.hash(cx, cz, UInt64(sub + 1))) * 0.02
+        let jitter = SIMD3<Float>(v, v, v * 0.5)
         let slope = course.baseSlope(atZ: cz)
         let bn = simd_normalize(SIMD3<Float>(0, 1, Float(-slope)))
         let cosRel = simd_dot(n, bn)
 
         if abs(cx) > hw + 0.05 {
-            // Banks (and any wall leaning on them).
+            // Banks (and any wall leaning on them): wind-packed, a bit duller,
+            // with cut snow layers showing where it's steep.
             if let c = shapeColor(cx, cz, y: y, cosRel: cosRel, jitter: jitter) { return c }
-            let bv = Float(ParkLook.hash(cx, cz, 11)) * 0.05
-            let base: SIMD3<Float> = ParkLook.bankSnow + SIMD3<Float>(bv, bv, bv * 0.5)
-            return steepShade(base * checker, cosRel: cosRel, k: 1.2)
+            let bv = Float(ParkLook.hash((cx / 3).rounded(), (cz / 5).rounded(), 11)) * 0.035
+            let base: SIMD3<Float> = ParkLook.bankSnow + SIMD3<Float>(bv, bv, bv * 0.4)
+            if cosRel < 0.8 { return TerrainDress.layered(base, y: y) }
+            return base
         }
         if let c = shapeColor(cx, cz, y: y, cosRel: cosRel, jitter: jitter) { return c }
         if abs(cx) > hw - 1.0 { return ParkLook.dyeBlue + jitter }
@@ -515,9 +589,30 @@ struct TerrainDress {
             }
         }
         if raised {
-            return steepShade(ParkLook.parkSnow, cosRel: cosRel, k: 4) + jitter
+            // Packed park snow, a touch brighter than the run so features read;
+            // cut side walls show their layers; landings wear icy patches.
+            if cosRel < 0.72 { return TerrainDress.layered(ParkLook.parkSnow, y: y) }
+            for mi in mounds {
+                let m = course.mounds[mi]
+                guard let kn = m.knuckleS, let end = m.landingEndS else { continue }
+                let l = m.local(x: cx, z: cz)
+                guard l.s > kn + 1.5, l.s < end, abs(l.t) < m.halfWidth * 0.7 else { continue }
+                if ParkLook.hash((cx / 1.6).rounded(), (cz / 2.4).rounded(), 41) > 0.35 { return ParkLook.iceSnow + jitter * 0.5 }
+            }
+            return ParkLook.parkSnow + jitter
         }
-        return ParkLook.runSnow * checker + jitter
+        // The groomed run: faint broad grooming passes (machine widths), the
+        // texture adds the corduroy itself.
+        let pass = Int(((cx + 1000) / 4.6).rounded(.down)) % 2 == 0 ? Float(1) : 0.975
+        return ParkLook.runSnow * pass + jitter
+    }
+
+    /// Stratified snow on a cut wall: thin bands by height.
+    static func layered(_ base: SIMD3<Float>, y: Double) -> SIMD3<Float> {
+        let band = ((y + 1000) / 0.42).rounded(.down)
+        let k = Int(band) % 3
+        let f: Float = k == 0 ? 0.9 : (k == 1 ? 1.0 : 0.95)
+        return SIMD3<Float>(base.x * f, base.y * f, min(1, base.z * (f + 0.03)))
     }
 
     /// Dressing of the shape that dominates (cx, cz), nil = not on a shape.
@@ -556,6 +651,8 @@ struct TerrainDress {
             guard onShape else { return nil }
             if d < 0 {
                 if s > 0.6 && s < 1.4 { return ParkLook.lipOrange }      // drop-in line
+                // Polished, icy floor down the middle; groomed bands either side.
+                if abs(t) < f * 0.45 { return ParkLook.iceSnow * 1.04 + jitter * 0.5 }
                 let band = Int(((t + 1000) / 0.75).rounded(.down)) % 2
                 return ParkLook.parkSnow * (band == 0 ? 0.955 : 1.0) + jitter * 0.5
             }

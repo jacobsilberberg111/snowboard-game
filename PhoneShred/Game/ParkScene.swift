@@ -6,7 +6,9 @@ import UIKit
 /// The meshes of one park chunk (a ~48 m slice of the run, split in up to three
 /// columns). Each non-empty mesh becomes one node (= one draw call).
 struct ChunkMeshes {
-    /// Terrain, features and big landmarks (no LOD).
+    /// The snow surface (textured with the grain).
+    var snow = ParkMesh()
+    /// Features and big landmarks (no LOD).
     var lit = ParkMesh()
     /// Decoration (trees, rocks, crowds, small props) ...
     var props = ParkMesh()
@@ -17,7 +19,9 @@ struct ChunkMeshes {
     /// Sign / banner text quads (text atlas).
     var text = TextMesh()
 
-    var triangleCount: Int { lit.triangleCount + props.triangleCount + glow.triangleCount + text.triangleCount }
+    var triangleCount: Int {
+        snow.triangleCount + lit.triangleCount + props.triangleCount + glow.triangleCount + text.triangleCount
+    }
 }
 
 /// Chunk layout: rows of terrain tiles grouped into ~48 m z slices, tile
@@ -94,10 +98,12 @@ final class ParkContext {
     let text: ParkText
     let items: [[ParkItem]]
     let routeColors: [String: SIMD3<Float>]
+    let light: ParkLight
 
     init(course: Course) {
         self.course = course
         slope = Float(course.slopeAngle)
+        light = ParkLight(slope: course.slopeAngle)
         let lm = ParkProps.landmarks(course)
         landmarks = lm
         pads = lm.pads
@@ -131,9 +137,15 @@ final class ParkContext {
         let rows = grid.tileRows(of: key)
         let cols = grid.groups[grid.group(of: key)]
         if !rows.isEmpty && !cols.isEmpty {
-            terrain.build(cols: cols.lowerBound, cols.upperBound, rows: rows.lowerBound, rows.upperBound, into: &m.lit)
+            terrain.build(cols: cols.lowerBound, cols.upperBound, rows: rows.lowerBound, rows.upperBound, into: &m.snow)
         }
         for it in items[key] { it.build(self, &m) }
+        if ParkLook.bakedLighting {
+            m.snow.bake(light, gain: Float(1 / ArtGenerator.snowTextureMean))
+            m.lit.bake(light)
+            m.props.bake(light)
+            m.propsLo.bake(light)
+        }
         return m
     }
 }
@@ -203,6 +215,7 @@ final class ParkRenderer {
     let context: ParkContext
     private let litMaterial = ParkLook.vertexLit()
     private let glowMaterial = ParkLook.vertexGlow()
+    private let snowMaterial = ParkLook.snowMaterial(ArtGenerator.snowTexture().uiImage())
     private let textMaterial: SCNMaterial
     private let lock = NSLock()
     private var ready: [(Int, ChunkNodes)] = []
@@ -336,6 +349,7 @@ final class ParkRenderer {
             n.castsShadow = false
             nodes.append(n)
         }
+        if !m.snow.isEmpty { node(m.snow.geometry(material: snowMaterial), "snow") }
         if !m.lit.isEmpty { node(m.lit.geometry(material: litMaterial), "park") }
         if !m.props.isEmpty {
             let g = m.props.geometry(material: litMaterial)

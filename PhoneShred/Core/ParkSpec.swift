@@ -28,6 +28,10 @@ struct Route: Equatable {
     var color: RGBColor
     var features: [String]
     var path: [LinePoint] = []
+    /// Mountains: the trails this route rides, in order (a trail it splits onto
+    /// or merges into follows the one before). Used for the path when `path` is
+    /// empty.
+    var trails: [String] = []
 }
 
 /// Decoration (render only; physics never touches props).
@@ -296,6 +300,19 @@ struct FeatureSpec: Equatable {
     var entrySpeed: Double? = nil
     /// Override for where you ride in from (respawns / bots / banners).
     var approach: LinePoint? = nil
+    /// Trail-relative placement (mountains): when set, `x`, `z` and `yaw` are
+    /// computed from the trail (its centreline at `at` metres, `offset` across,
+    /// `yaw` relative to the trail's direction) and the values above are ignored.
+    var on: TrailRef? = nil
+}
+
+extension FeatureSpec {
+    /// A feature placed on a trail (see `TrailRef`).
+    init(id: String, name: String, on: TrailRef, shape: FeatureShape, routes: [String] = [],
+         entrySpeed: Double? = nil, approach: LinePoint? = nil) {
+        self.init(id: id, name: name, x: 0, z: 0, yaw: 0, shape: shape, routes: routes, entrySpeed: entrySpeed,
+                  approach: approach, on: on)
+    }
 }
 
 struct ParkSpec {
@@ -310,6 +327,9 @@ struct ParkSpec {
     var routes: [Route] = []
     /// Slope frame angle (degrees). Leave at 15: the renderer tilts by it.
     var frameAngle = 15.0
+    /// The mountain the park is built on (natural terrain, trails, trees). nil =
+    /// the plain run (pitch profile only).
+    var mountain: MountainSpec? = nil
 }
 
 // MARK: - Compiler
@@ -322,8 +342,25 @@ extension Course {
         var shapes: [TerrainShape] = []
         var railSpecs: [(rail: Rail, fromBuilder: Bool)] = []
         var approaches: [String: LinePoint] = [:]
+        let onMountain = spec.mountain != nil
 
-        for f in spec.features {
+        // Mountains: trail centrelines first (trail-relative placement needs them).
+        let trailGeo = spec.mountain.map { MountainField.buildTrails($0) } ?? []
+        var axisOf: [String: Double] = [:]      // feature id -> riding direction (radians)
+        var features: [FeatureSpec] = []
+        for var f in spec.features {
+            if let on = f.on, let t = trailGeo.first(where: { $0.id == on.trail }) {
+                let p = t.point(at: on.at, offset: on.offset)
+                let h = t.heading(at: on.at)
+                f.x = p.x
+                f.z = p.z
+                f.yaw = deg(h) + on.yaw
+                axisOf[f.id] = h
+            }
+            features.append(f)
+        }
+
+        for f in features {
             let yaw = rad(f.yaw)
             let line = ParkLine(routeID: f.routes.first)
             let routes = f.routes
@@ -334,6 +371,9 @@ extension Course {
                                      routes: routes, entrySpeed: f.entrySpeed ?? speed)
                 if let a = f.approach {
                     s.approachPoint = (a.x, a.z)
+                } else if onMountain {
+                    let p = s.point(s: s.localBounds.sLo - 10, t: 0)
+                    s.approachPoint = (clamp(p.x, -spec.halfWidth + 3, spec.halfWidth - 3), p.z)
                 } else {
                     let p = s.point(s: s.localBounds.sLo - 10, t: 0)
                     s.approachPoint = (clamp(p.x, -spec.halfWidth + 3, spec.halfWidth - 3), max(s.maxZ, min(p.z, spec.startZ)))
@@ -349,29 +389,30 @@ extension Course {
             case .table(let size):
                 let p = size.params
                 b.table(f.name, line: line, x: f.x, zStart: f.z, ramp: p.ramp, lip: p.lip, width: p.width, deck: p.deck,
-                        drop: p.drop, speed: f.entrySpeed ?? p.speed, id: f.id, routes: routes)
+                        drop: p.drop, speed: f.entrySpeed ?? p.speed, id: f.id, routes: routes, yaw: yaw)
             case .tableCustom(let p):
                 b.table(f.name, line: line, x: f.x, zStart: f.z, ramp: p.ramp, lip: p.lip, width: p.width, deck: p.deck,
-                        drop: p.drop, speed: f.entrySpeed ?? p.speed, id: f.id, routes: routes)
+                        drop: p.drop, speed: f.entrySpeed ?? p.speed, id: f.id, routes: routes, yaw: yaw)
             case .gap(let p):
                 b.gap(f.name, line: line, x: f.x, zStart: f.z, ramp: p.ramp, lip: p.lip, width: p.width,
                       knuckleDist: p.knuckleDist, knuckleH: p.knuckleH, drop: p.drop, speed: f.entrySpeed ?? p.speed,
-                      id: f.id, routes: routes)
+                      id: f.id, routes: routes, yaw: yaw)
             case .stepUp(let p):
                 b.stepUpDown(x: f.x, zStart: f.z, line: line, width: p.width, ramp1: p.ramp1, lip1: p.lip1,
                              faceDist: p.faceDist, deckH: p.deckH, deckLen: p.deckLen, ramp2: p.ramp2, lip2: p.lip2,
                              knuckleDist: p.knuckleDist, drop: p.drop, speed1: f.entrySpeed ?? p.speed1, speed2: p.speed2,
-                             names: (f.name, f.name == "Step-Up" ? "Step-Down" : f.name + " Step-Down"), id: f.id, routes: routes)
+                             names: (f.name, f.name == "Step-Up" ? "Step-Down" : f.name + " Step-Down"), id: f.id, routes: routes,
+                             yaw: yaw)
             case .stepDown(let p):
                 b.stepDown(f.name, line: line, x: f.x, zStart: f.z, width: p.width, rampUp: p.rampUp, deckH: p.deckH,
                            deckLen: p.deckLen, ramp: p.ramp, lip: p.lip, knuckleDist: p.knuckleDist, drop: p.drop,
-                           speed: f.entrySpeed ?? p.speed, id: f.id, routes: routes)
+                           speed: f.entrySpeed ?? p.speed, id: f.id, routes: routes, yaw: yaw)
             case .kicker(let p):
                 b.kicker(f.name, line: line, x: f.x, zStart: f.z, yaw: yaw, ramp: p.ramp, lip: p.lip, width: p.width,
-                         speed: f.entrySpeed ?? p.speed, id: f.id, routes: routes)
+                         speed: f.entrySpeed ?? p.speed, id: f.id, routes: routes, axisYaw: axisOf[f.id] ?? (onMountain ? yaw : 0))
             case .hip(let p):
                 b.hip(f.name, line: line, x: f.x, zStart: f.z, yaw: yaw, ramp: p.ramp, lip: p.lip, width: p.width,
-                      speed: f.entrySpeed ?? p.speed, id: f.id, routes: routes)
+                      speed: f.entrySpeed ?? p.speed, id: f.id, routes: routes, axisYaw: axisOf[f.id] ?? 0)
             case .halfpipe(let p):
                 let g = HalfpipeGeom(length: p.length, floorWidth: p.floorWidth,
                                      wall: TransitionProfile(height: p.wallHeight, lipAngleDegrees: p.lipAngle, vert: p.vert),
@@ -497,10 +538,23 @@ extension Course {
             if approaches[f.id] == nil { approaches[f.id] = LinePoint(x: f.x, z: f.z) }
         }
 
+        // Mountain: bake the natural terrain and the groomed trails, then grade a
+        // flat pad under every feature so it rides as designed on any slope.
+        var mountain: MountainField?
+        if let ms = spec.mountain {
+            var m = MountainField.bake(spec: ms, pitch: pitch, frameAngle: frame,
+                                       minX: -(spec.halfWidth + 45), maxX: spec.halfWidth + 45,
+                                       minZ: spec.finishZ - 135, maxZ: spec.startZ + 55)
+            m.applyPads(Course.featurePads(mounds: b.mounds, kickers: b.kickers, shapes: shapes,
+                                           rails: b.rails + railSpecs.map(\.rail)), pitch: pitch)
+            mountain = m
+        }
+        func natural(_ x: Double, _ z: Double) -> Double { pitch.height(atZ: z) + (mountain?.macro(x: x, z: z).h ?? 0) }
+
         // Rails: lift onto the base surface, subdividing long segments so they
-        // follow pitch changes.
+        // follow pitch changes (and the mountain's pads).
         func lift(_ r: Rail) -> Rail {
-            guard !pitch.isFlat else { return r }
+            guard !pitch.isFlat || mountain != nil else { return r }
             var out: [Vec3] = []
             for i in r.points.indices {
                 let p = r.points[i]
@@ -511,11 +565,11 @@ extension Course {
                         for k in 1...n {
                             let u = Double(k) / Double(n + 1)
                             let m = q + (p - q) * u
-                            out.append(Vec3(m.x, m.y + pitch.height(atZ: m.z), m.z))
+                            out.append(Vec3(m.x, m.y + natural(m.x, m.z), m.z))
                         }
                     }
                 }
-                out.append(Vec3(p.x, p.y + pitch.height(atZ: p.z), p.z))
+                out.append(Vec3(p.x, p.y + natural(p.x, p.z), p.z))
             }
             var r2 = Rail(points: out, width: r.width, style: r.style, name: r.name, id: r.id, line: r.line,
                           routes: r.routes, entrySpeed: r.entrySpeed)
@@ -528,6 +582,9 @@ extension Course {
         var guides: [LineGuide] = []
         for r in spec.routes {
             var pts = r.path
+            if pts.isEmpty, !r.trails.isEmpty, let m = mountain {
+                pts = m.routePath(r.trails)
+            }
             if pts.isEmpty {
                 let ap = r.features.compactMap { approaches[$0] }.sorted { $0.z > $1.z }
                 if let f = ap.first { pts.append(LinePoint(x: f.x, z: spec.startZ)) }
@@ -539,7 +596,8 @@ extension Course {
 
         self.init(name: spec.name, slopeAngle: frame, halfWidth: spec.halfWidth, startZ: spec.startZ,
                   finishZ: spec.finishZ, kickers: b.kickers, rails: rails, mounds: b.mounds, shapes: shapes,
-                  pitch: spec.pitch, guides: guides, routes: spec.routes, props: spec.props)
+                  pitch: spec.pitch, guides: guides, routes: spec.routes,
+                  props: spec.props + (mountain?.treeProps(halfWidth: spec.halfWidth) ?? []), mountain: mountain)
     }
 }
 
@@ -616,6 +674,38 @@ extension ParkSpec {
 }
 
 extension Course {
+    /// The footprints graded flat under features on a mountain: every mound
+    /// (table family, rollers), free-standing kicker (+ its landing), analytic
+    /// shape and rail, in their own frames.
+    static func featurePads(mounds: [Mound], kickers: [Kicker], shapes: [TerrainShape], rails: [Rail]) -> [MountainField.Pad] {
+        var pads: [MountainField.Pad] = []
+        for m in mounds {
+            let r = m.sRange, w = m.halfWidth + m.skirt
+            pads.append(MountainField.Pad(x: m.x, z: m.z, yaw: m.yaw, sLo: r.lo - 2, sHi: r.hi, tLo: -w, tHi: w))
+        }
+        for k in kickers where !k.sculpted {
+            let w = k.width / 2 + 1.5
+            pads.append(MountainField.Pad(x: k.x, z: k.zStart, yaw: k.yaw, sLo: -4, sHi: k.length + 28, tLo: -w, tHi: w))
+        }
+        for s in shapes {
+            let b = s.localBounds
+            pads.append(MountainField.Pad(x: s.x, z: s.z, yaw: s.yaw, sLo: b.sLo, sHi: b.sHi, tLo: b.tLo, tHi: b.tHi))
+        }
+        for r in rails {
+            let h0 = r.heading(at: 0)
+            let sn = sin(h0), cs = cos(h0)
+            var sl = 0.0, sh = 0.0, tl = 0.0, th = 0.0
+            for p in r.points {
+                let dx = p.x - r.start.x, dz = p.z - r.start.z
+                let s = dx * sn - dz * cs, t = dx * cs + dz * sn
+                sl = min(sl, s); sh = max(sh, s); tl = min(tl, t); th = max(th, t)
+            }
+            let w = r.width / 2 + 1.5
+            pads.append(MountainField.Pad(x: r.start.x, z: r.start.z, yaw: h0, sLo: sl - 4, sHi: sh + 3, tLo: tl - w, tHi: th + w))
+        }
+        return pads
+    }
+
     /// Height a single feature contributes at (x, z) (nil if unknown).
     func featureContribution(_ f: FeatureLine, x: Double, z: Double) -> Double? {
         switch f.source {

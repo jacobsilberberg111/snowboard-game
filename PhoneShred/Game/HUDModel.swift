@@ -33,18 +33,9 @@ struct HUDSnapshot: Equatable {
     var trickQuality: LandingQuality?
 }
 
-/// Landing grade stamp shown under trick popups.
-enum TrickGrade: Equatable {
-    case perfect, clean, sketchy
-}
-
 /// Event-driven HUD effect triggers. Serials are bumped each time something happens;
 /// views use them as animation triggers / view identities. Times are `HUDSnapshot.time`.
 struct HUDFX: Equatable {
-    var stampSerial = 0
-    var stampGrade = TrickGrade.clean
-    var stampTime = -100.0
-
     var comboPulse = 0
     var comboBreak = 0
     var comboBreakValue = 1
@@ -85,51 +76,35 @@ final class HUDModel: ObservableObject {
     private static func process(previous old: HUDSnapshot, next s: HUDSnapshot,
                                 events: [FeelEvent], fx f: inout HUDFX) {
         let now = s.time
-        var sawTrickEvent = false
         let perfect = events.contains(.perfectLanding)
 
+        // Flashes are edge-only (see `ScreenFlash`): the middle gets at most ~8% tint
+        // for 0.2 s, so a landing is never hidden.
         for e in events {
             switch e {
             case .trickAwarded(_, let points, _, let quality):
-                sawTrickEvent = true
-                f.stampSerial += 1
-                f.stampTime = now
-                if perfect {
-                    f.stampGrade = .perfect
-                } else {
-                    f.stampGrade = quality == .sketchy ? .sketchy : .clean
-                }
                 if perfect || (quality == .clean && points >= 400) {
                     f.flashSerial += 1
-                    f.flashStrength = perfect ? 0.45 : 0.22
+                    f.flashStrength = perfect ? 0.5 : 0.3
                     f.flashIsBail = false
                 }
             case .namedCombo:
                 f.comboPulse += 1
                 f.flashSerial += 1
-                f.flashStrength = 0.3
+                f.flashStrength = 0.35
                 f.flashIsBail = false
             case .bail:
                 f.flashSerial += 1
-                f.flashStrength = 0.3
+                f.flashStrength = 0.45
                 f.flashIsBail = true
             case .tossCatch(let quality):
                 // Phone caught: a quick blink marks the moment the rider starts the trick.
                 f.flashSerial += 1
-                f.flashStrength = quality == .bail ? 0.12 : 0.2
+                f.flashStrength = quality == .bail ? 0.15 : 0.25
                 f.flashIsBail = false
             default:
                 break
             }
-        }
-
-        // Fallback: a new trick/sketchy popup without an event in this batch.
-        if !sawTrickEvent, let newest = s.popups.last,
-           newest.id != old.popups.last?.id,
-           newest.style == .trick || newest.style == .sketchy {
-            f.stampSerial += 1
-            f.stampTime = now
-            f.stampGrade = newest.style == .sketchy ? .sketchy : .clean
         }
 
         // Combo meter: pulse when it climbs, shatter when it drops from a real combo.
