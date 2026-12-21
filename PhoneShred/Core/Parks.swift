@@ -1,7 +1,8 @@
 import Foundation
 
-// Park specs. `Course.standard` = Aurora Peak (the layout agent replaces it with
-// a bigger park); `Course.testPark` = one of every feature type.
+// Park specs. `Course.standard` = Starfall Basin (Park_Starfall.swift);
+// `Course.auroraPeak` = the previous park; `Course.testPark` = one of every
+// feature type.
 
 extension ParkSpec {
     // MARK: Aurora Peak (ported 1:1 from the original builder)

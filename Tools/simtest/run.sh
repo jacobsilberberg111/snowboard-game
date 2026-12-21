@@ -4,5 +4,5 @@
 set -e
 cd "$(dirname "$0")/../.."
 SWIFTC=${SWIFTC:-swiftc}
-"$SWIFTC" -swift-version 5 -O PhoneShred/Core/*.swift Tools/simtest/main.swift -o /tmp/phoneshred-simtest
+"$SWIFTC" -swift-version 5 -O PhoneShred/Core/*.swift Tools/simtest/*.swift -o /tmp/phoneshred-simtest
 /tmp/phoneshred-simtest

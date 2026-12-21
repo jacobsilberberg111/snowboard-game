@@ -176,6 +176,12 @@ final class GameSim {
     static let vertAssistSteepness = rad(62)
     /// ...and keep this much (m/s) drift back toward the middle.
     static let vertAssistInward = 0.4
+    /// Vert air height cap (m above the coping): airs up to `vertAirKnee` are
+    /// untouched; above it the height is compressed softly toward `vertAirMax`, so
+    /// more speed / a pop still goes higher but a hard-carved 18° pipe can't throw
+    /// you 8-10 m out (2.2 m natural -> 2.2, 4 -> 3.3, 8 -> 4.3, 12 -> 4.5).
+    static let vertAirKnee = 2.2
+    static let vertAirMax = 4.6
     /// Big-air rule (see `isBigLaunch`).
     static let bigAirMinSteepness = rad(20)
     static let bigAirTime = 0.85
@@ -1104,6 +1110,7 @@ final class GameSim {
         // Vert assist: off a (near-)vertical pipe / quarterpipe / bowl wall, square
         // the air up so it comes back down into the transition, not onto the deck.
         let faceSteep = relSteepness(face, z: p.z)
+        var vertTakeoff = false
         if let s = shape, s.kind.vertAssist, faceSteep > Self.vertAssistSteepness {
             let nh = Vec3(face.normal.x, 0, face.normal.z)
             let l = nh.length
@@ -1114,6 +1121,7 @@ final class GameSim {
                 velocity.z += (Self.vertAssistInward - c) * u.z
             }
             airNoSteer = true
+            vertTakeoff = true
         }
         // Spine transfer assist: off the ridge, trim the drift across it so the
         // air comes down on the far transition instead of the flat beyond it.
@@ -1141,6 +1149,7 @@ final class GameSim {
         }
         lipPopBuffer = nil
         lipPopOnTerrain = false
+        if vertTakeoff { capVertAir() }
         let f = shapeIdx.flatMap { course.featureLine(shape: $0) }
         if isBigLaunch(shape: shape, steepness: faceSteep, natural: !popped) {
             promoteToBigAir(feature: f, popped: popped)
@@ -1635,6 +1644,38 @@ final class GameSim {
         grabActive = nil
         grabHold = 0
         grabTime = 0
+    }
+
+    /// Height (m) a vertical speed `vy` carries you above where you are, with the
+    /// air gravity profile (hang near the apex).
+    static func apexHeight(vy: Double, slopeAngle: Double) -> Double {
+        guard vy > 0 else { return 0 }
+        let g = gravityAccel * airGravityScale * cos(slopeAngle)
+        let n = 64
+        let dv = vy / Double(n)
+        var h = 0.0
+        for i in 0..<n {
+            let v = (Double(i) + 0.5) * dv
+            h += v * dv / (g * airGravityProfile(v))
+        }
+        return h
+    }
+
+    /// Vert air cap: softly compresses the height of an air off a pipe /
+    /// quarterpipe / bowl coping toward `vertAirMax` (see the constants).
+    private func capVertAir() {
+        let vy = velocity.y
+        let h = Self.apexHeight(vy: vy, slopeAngle: course.slopeAngle)
+        let knee = Self.vertAirKnee, span = Self.vertAirMax - Self.vertAirKnee
+        guard h > knee else { return }
+        let want = knee + span * (1 - exp(-(h - knee) / span))
+        // Invert apexHeight by bisection.
+        var lo = 0.0, hi = vy
+        for _ in 0..<30 {
+            let mid = (lo + hi) / 2
+            if Self.apexHeight(vy: mid, slopeAngle: course.slopeAngle) < want { lo = mid } else { hi = mid }
+        }
+        velocity.y = (lo + hi) / 2
     }
 
     /// Seconds (sim) until we touch down, following the same gravity profile.

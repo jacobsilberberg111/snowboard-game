@@ -396,7 +396,9 @@ struct Course {
     )
 
     /// The game's park.
-    static let standard = Course(spec: .auroraPeak)
+    static let standard = Course(spec: .starfallBasin)
+    /// The previous shipping park (kept for tests and as a smaller layout).
+    static let auroraPeak = Course(spec: .auroraPeak)
     /// One of every feature type (physics tests, layout reference).
     static let testPark = Course(spec: .testPark)
 

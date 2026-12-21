@@ -528,7 +528,7 @@ check(runEvents.first == "countdownTick" && runEvents.contains("go") && runEvent
 // MARK: - Big park
 
 print("--- park layout")
-let park = Course.standard
+let park = Course(spec: .auroraPeak)
 do {
     check(park.name == "Aurora Peak Park" && park.finishZ < -1200 && park.halfWidth >= 30,
           "park '\(park.name)': \(Int(-park.finishZ)) m long, \(Int(park.halfWidth * 2)) m wide")
@@ -1572,6 +1572,8 @@ do {
     }
     check(allOK, "test park fuzz: 6 random full runs stay finite and in bounds (\(finished) reached the finish)")
 }
+
+runStarfallTests()
 
 print(failures == 0 ? "\nALL PASS" : "\n\(failures) FAILURE(S)")
 exit(failures == 0 ? 0 : 1)
