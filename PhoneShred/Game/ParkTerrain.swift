@@ -97,6 +97,10 @@ enum ParkTerrain {
                 xs.append(m.x + m.halfWidth - 0.6)
             }
         }
+        // Terrain shapes (pipes, quarterpipes, spines, bowls, cliffs...): their
+        // key lines plus fine sampling across curvy parts.
+        let shapeXs = course.meshLines(minX: -meshHalfWidth, maxX: meshHalfWidth, minZ: bottom, maxZ: top, coarse: 1e9).xs
+        xs += shapeXs.filter { abs($0) < meshHalfWidth - 1e-6 }
         return xs
     }
 
@@ -124,6 +128,8 @@ enum ParkTerrain {
                 }
             }
         }
+        // Terrain shapes: key lines and fine rows across their curvy parts.
+        zs += course.meshLines(minX: -meshHalfWidth, maxX: meshHalfWidth, minZ: bottom, maxZ: top, coarse: 1e9).zs
         // Sculpted kickers: a row just below the lip for the orange lip stripe.
         for k in course.kickers where k.sculpted && abs(k.yaw) < 0.05 {
             zs.append(k.zStart - (k.length - 0.4))

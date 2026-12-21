@@ -7,10 +7,13 @@ import simd
 enum ParkFeatures {
     static func build(_ course: Course, into chunks: inout ParkChunks) {
         for k in course.kickers where !k.sculpted {
-            chunks.add(atZ: k.zStart) { addKicker(k, into: &$0) }
+            let base = course.baseHeight(atZ: k.zStart)
+            chunks.add(atZ: k.zStart) { addKicker(k, base: base, into: &$0) }
         }
         for r in course.rails {
-            chunks.add(atZ: (r.zStart + r.zEnd) / 2) { addRail(r, into: &$0) }
+            chunks.add(atZ: (r.zStart + r.zEnd) / 2) {
+                addRail(r, ground: { course.terrainHeight(x: $0, z: $1) }, into: &$0)
+            }
         }
         addRoutes(course, into: &chunks)
     }
@@ -18,11 +21,13 @@ enum ParkFeatures {
     // MARK: Kickers
 
     /// A free-standing wedge, turned by its yaw, on its base height.
-    static func addKicker(_ k: Kicker, into mesh: inout ParkMesh) {
+    /// `base` is the slope's pitch-profile height at the ramp foot (0 on a
+    /// constant-pitch park); kicker heights are relative to it.
+    static func addKicker(_ k: Kicker, base: Double = 0, into mesh: inout ParkMesh) {
         let sy = Float(sin(k.yaw)), cy = Float(cos(k.yaw))
         let fwd = SIMD3<Float>(sy, 0, -cy)       // riding direction
         let right = SIMD3<Float>(cy, 0, sy)      // across (+t)
-        let foot = SIMD3<Float>(Float(k.x), Float(k.baseY), Float(k.zStart))
+        let foot = SIMD3<Float>(Float(k.x), Float(base + k.baseY), Float(k.zStart))
         let L = Float(k.length), H = Float(k.height), w2 = Float(k.width / 2)
         func p(_ s: Float, _ t: Float, _ h: Float) -> SIMD3<Float> { foot + fwd * s + right * t + SIMD3<Float>(0, h, 0) }
 
@@ -56,59 +61,81 @@ enum ParkFeatures {
 
     // MARK: Rails and boxes
 
-    static func addRail(_ r: Rail, into mesh: inout ParkMesh) {
-        let x = Float(r.x)
-        let knots = r.knots
-        guard knots.count >= 2 else { return }
-        func top(_ k: RailKnot) -> SIMD3<Float> { SIMD3<Float>(x, Float(k.h), Float(k.z)) }
+    /// Draws a rail / box along its 3D polyline (curved, kinked, rainbow and
+    /// yawed rails included). `ground` gives the snow height under a point, so
+    /// legs and box bodies reach the snow on pitched slopes and over ditches.
+    static func addRail(_ r: Rail, ground: @escaping (Double, Double) -> Double, into mesh: inout ParkMesh) {
+        let pts = r.points
+        guard pts.count >= 2 else { return }
+        func v(_ p: Vec3) -> SIMD3<Float> { SIMD3<Float>(Float(p.x), Float(p.y), Float(p.z)) }
+        /// Unit plan vector to the rider's right of the segment a -> b.
+        func side(_ a: Vec3, _ b: Vec3) -> SIMD3<Float> {
+            let dx = b.x - a.x, dz = b.z - a.z
+            let l = max(hypot(dx, dz), 1e-6)
+            return SIMD3<Float>(Float(-dz / l), 0, Float(dx / l))
+        }
+        func groundY(_ p: Vec3) -> Float { Float(ground(p.x, p.z)) - 0.05 }
 
         if r.isBox {
             let w2 = Float(r.width / 2)
             let bw2 = w2 * 0.88
             let slab: Float = 0.06
-            for i in 0..<(knots.count - 1) {
-                let a = top(knots[i]), b = top(knots[i + 1])
+            let down = SIMD3<Float>(0, slab, 0)
+            for i in 0..<(pts.count - 1) {
+                let a = v(pts[i]), b = v(pts[i + 1])
+                let rt = side(pts[i], pts[i + 1])
+                let ab = a - down, bb = b - down
                 // Top slab (the sliding surface) following the profile.
-                let at = a, bt = b, ab = a - SIMD3<Float>(0, slab, 0), bb = b - SIMD3<Float>(0, slab, 0)
-                mesh.faceQuad(at + SIMD3<Float>(-w2, 0, 0), at + SIMD3<Float>(w2, 0, 0),
-                              bt + SIMD3<Float>(w2, 0, 0), bt + SIMD3<Float>(-w2, 0, 0),
+                mesh.faceQuad(a - rt * w2, a + rt * w2, b + rt * w2, b - rt * w2,
                               outward: SIMD3<Float>(0, 1, 0), color: ParkLook.boxTop)
                 for sx: Float in [-1, 1] {
-                    mesh.faceQuad(at + SIMD3<Float>(sx * w2, 0, 0), bt + SIMD3<Float>(sx * w2, 0, 0),
-                                  bb + SIMD3<Float>(sx * w2, 0, 0), ab + SIMD3<Float>(sx * w2, 0, 0),
-                                  outward: SIMD3<Float>(sx, 0, 0), color: ParkLook.lipOrange)
+                    mesh.faceQuad(a + rt * (sx * w2), b + rt * (sx * w2), bb + rt * (sx * w2), ab + rt * (sx * w2),
+                                  outward: rt * sx, color: ParkLook.lipOrange)
                     // Body side down to the snow.
-                    let a0 = SIMD3<Float>(x + sx * bw2, -0.05, a.z), b0 = SIMD3<Float>(x + sx * bw2, -0.05, b.z)
-                    mesh.faceQuad(a0, b0, SIMD3<Float>(x + sx * bw2, bb.y, b.z), SIMD3<Float>(x + sx * bw2, ab.y, a.z),
-                                  outward: SIMD3<Float>(sx, 0, 0), color: ParkLook.boxBody)
+                    var a0 = a + rt * (sx * bw2), b0 = b + rt * (sx * bw2)
+                    a0.y = groundY(pts[i]); b0.y = groundY(pts[i + 1])
+                    mesh.faceQuad(a0, b0, bb + rt * (sx * bw2), ab + rt * (sx * bw2),
+                                  outward: rt * sx, color: ParkLook.boxBody)
                 }
             }
             // End caps.
-            for (k, dir) in [(knots.first!, Float(1)), (knots.last!, Float(-1))] {
-                let z = Float(k.z), h = Float(k.h)
-                mesh.faceQuad(SIMD3<Float>(x - bw2, -0.05, z), SIMD3<Float>(x + bw2, -0.05, z),
-                              SIMD3<Float>(x + bw2, h - slab, z), SIMD3<Float>(x - bw2, h - slab, z),
-                              outward: SIMD3<Float>(0, 0, dir), color: ParkLook.boxBody * 0.85)
-                mesh.faceQuad(SIMD3<Float>(x - w2, h - slab, z), SIMD3<Float>(x + w2, h - slab, z),
-                              SIMD3<Float>(x + w2, h, z), SIMD3<Float>(x - w2, h, z),
-                              outward: SIMD3<Float>(0, 0, dir), color: ParkLook.lipOrange)
+            let n = pts.count
+            for (i, j, dir) in [(0, 1, Float(1)), (n - 1, n - 2, Float(-1))] {
+                let p = v(pts[i])
+                let rt = side(pts[min(i, j)], pts[max(i, j)])
+                let fwd = simd_normalize(SIMD3<Float>(p.x - Float(pts[j].x), 0, p.z - Float(pts[j].z)))
+                let g = groundY(pts[i])
+                func at(_ t: Float, _ y: Float) -> SIMD3<Float> { SIMD3<Float>(p.x, y, p.z) + rt * t }
+                mesh.faceQuad(at(-bw2, g), at(bw2, g), at(bw2, p.y - slab), at(-bw2, p.y - slab),
+                              outward: fwd, color: ParkLook.boxBody * 0.85)
+                mesh.faceQuad(at(-w2, p.y - slab), at(w2, p.y - slab), at(w2, p.y), at(-w2, p.y),
+                              outward: fwd, color: ParkLook.lipOrange)
+                _ = dir
             }
             // Snow on-ramp wedge in front of the box (ride-on).
-            let s = knots[0]
-            let z0 = Float(s.z), h0 = Float(s.h) - slab
+            let s0 = pts[0], s1 = pts[1]
+            let rt = side(s0, s1)
+            let p0 = v(s0)
+            let back = -simd_normalize(SIMD3<Float>(Float(s1.x - s0.x), 0, Float(s1.z - s0.z)))
             let wedgeLen: Float = 1.6
-            let f0 = SIMD3<Float>(x - bw2, 0, z0 + wedgeLen), f1 = SIMD3<Float>(x + bw2, 0, z0 + wedgeLen)
-            let t0 = SIMD3<Float>(x - bw2, h0, z0 + 0.01), t1 = SIMD3<Float>(x + bw2, h0, z0 + 0.01)
-            let wn = simd_normalize(SIMD3<Float>(0, wedgeLen, h0))
+            let footP = Vec3(s0.x + Double(back.x * wedgeLen), 0, s0.z + Double(back.z * wedgeLen))
+            let gf = groundY(footP) + 0.05, g0 = groundY(s0) + 0.05
+            let top0 = p0.y - slab
+            let foot = SIMD3<Float>(p0.x, gf, p0.z) + back * wedgeLen
+            let f0 = foot - rt * bw2, f1 = foot + rt * bw2
+            let t0 = SIMD3<Float>(p0.x, top0, p0.z) - rt * bw2 + back * 0.01
+            let t1 = SIMD3<Float>(p0.x, top0, p0.z) + rt * bw2 + back * 0.01
+            let wn = simd_normalize(SIMD3<Float>(0, 1, 0) * wedgeLen + back * (top0 - gf))
             mesh.faceQuad(f0, f1, t1, t0, outward: wn, color: ParkLook.rampSnow)
-            mesh.faceTri(f0, t0, SIMD3<Float>(x - bw2, 0, z0 + 0.01), outward: SIMD3<Float>(-1, 0, 0), color: ParkLook.shadeSnow)
-            mesh.faceTri(f1, t1, SIMD3<Float>(x + bw2, 0, z0 + 0.01), outward: SIMD3<Float>(1, 0, 0), color: ParkLook.shadeSnow)
+            mesh.faceTri(f0, t0, SIMD3<Float>(t0.x, g0, t0.z), outward: -rt, color: ParkLook.shadeSnow)
+            mesh.faceTri(f1, t1, SIMD3<Float>(t1.x, g0, t1.z), outward: rt, color: ParkLook.shadeSnow)
         } else {
             let t: Float = max(0.09, Float(r.width))
-            for i in 0..<(knots.count - 1) {
-                let a = top(knots[i]) - SIMD3<Float>(0, t / 2, 0)
-                let b = top(knots[i + 1]) - SIMD3<Float>(0, t / 2, 0)
-                // Overlap the joints a touch so kinks don't show gaps.
+            let drop = SIMD3<Float>(0, t / 2, 0)
+            for i in 0..<(pts.count - 1) {
+                let a = v(pts[i]) - drop
+                let b = v(pts[i + 1]) - drop
+                // Overlap the joints a touch so kinks and curves don't show gaps.
                 let dir = simd_normalize(b - a)
                 mesh.beam(from: a - dir * 0.03, to: b + dir * 0.03, thickness: t, color: ParkLook.steel)
             }
@@ -116,21 +143,22 @@ enum ParkFeatures {
             let len = r.length
             let n = max(2, Int((len / 5).rounded(.up)) + 1)
             for i in 0..<n {
-                let zl = r.zStart - 0.5 - (len - 1.0) * Double(i) / Double(n - 1)
-                let h = Float(r.height(atZ: zl)) - t
+                let sl = 0.5 + (len - 1.0) * Double(i) / Double(n - 1)
+                let p = r.point(at: sl)
+                let g = Float(ground(p.x, p.z))
+                let h = Float(p.y) - t - g
                 guard h > 0.05 else { continue }
-                let base = SIMD3<Float>(x, 0, Float(zl))
+                let base = SIMD3<Float>(Float(p.x), g, Float(p.z))
                 mesh.beam(from: base, to: base + SIMD3<Float>(0, h, 0), thickness: 0.06, color: ParkLook.steelDark,
                           up: SIMD3<Float>(0, 0, 1))
                 mesh.box(.onSlope(base), center: SIMD3<Float>(0, 0.02, 0), size: SIMD3<Float>(0.5, 0.05, 0.3),
                          color: ParkLook.steelDark)
             }
             // Coloured end caps so the start of the rail reads from a distance.
-            if let k0 = knots.first {
-                let p0 = top(k0) - SIMD3<Float>(0, t / 2, 0)
-                mesh.box(.onSlope(p0), center: SIMD3<Float>(0, 0, -0.15), size: SIMD3<Float>(0.13, 0.13, 0.3),
-                         color: ParkLook.lineColor(r.line))
-            }
+            let p0 = v(pts[0]) - drop
+            let yaw = Float(atan2(pts[1].x - pts[0].x, -(pts[1].z - pts[0].z)))
+            mesh.box(.onSlope(p0, yaw: -yaw), center: SIMD3<Float>(0, 0, -0.15), size: SIMD3<Float>(0.13, 0.13, 0.3),
+                     color: ParkLook.lineColor(r.line))
         }
     }
 

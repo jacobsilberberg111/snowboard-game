@@ -604,8 +604,8 @@ struct BotResult {
     var maxCombo = 1
 }
 
-func parkBot(plan: [FeatureLine], course: Course = park, verbose: Bool = false, tossAll: Bool = true,
-             maxSeconds: Double = 240) -> BotResult {
+func parkBot(plan: [FeatureLine], course: Course = park, route: String? = nil, verbose: Bool = false,
+             tossAll: Bool = true, maxSeconds: Double = 240) -> BotResult {
     let sim = GameSim(course: course)
     var input = SimInput()
     input.gravity = hold
@@ -644,7 +644,7 @@ func parkBot(plan: [FeatureLine], course: Course = park, verbose: Bool = false, 
         if let f = next {
             if (z - f.zStart > -1 && z - f.zStart < 95) || (f.kind == .terrain && z - f.zStart < 95) {
                 targetX = f.x
-                if f.kind == .terrain {
+                if f.kind == .terrain && f.source == .mound {
                     let m = course.mounds[f.index]
                     if m.kind == .berm && z <= m.maxZ + 5 && z > m.minZ + 25 {
                         // Carve up the bank.
@@ -652,7 +652,7 @@ func parkBot(plan: [FeatureLine], course: Course = park, verbose: Bool = false, 
                     }
                 }
                 if f.kind == .kicker || f.kind == .hip { targetSpeed = f.entrySpeed }
-            } else if let g = course.guide(f.line ?? .jump) {
+            } else if let g = (route ?? f.routes.first).flatMap({ course.guide(route: $0) }) ?? course.guide(f.line ?? .jump) {
                 targetX = g.x(atZ: z - 25)
             }
         }
@@ -670,6 +670,9 @@ func parkBot(plan: [FeatureLine], course: Course = park, verbose: Bool = false, 
             }
         }
         let desired = clamp((targetX - x) * 0.22, -0.75, 0.75)
+        if verbose && ProcessInfo.processInfo.environment["PB_TRACE"] != nil && Int(simT * 60) % 30 == 0 {
+            print(String(format: "   . t=%.1f z=%.0f x=%.1f tx=%.1f v=%.1f %@ next=%@", simT, z, x, targetX, sim.speed, "\(sim.state)", next.map { "\($0.name)" } ?? "-"))
+        }
         if sim.isGrinding {
             roll -= sim.balance * 0.25
         } else {
@@ -1171,6 +1174,403 @@ do {
         check(abs(f.roll(g0)) < 0.01, "neutral roll is 0 at pitch \(pitchDeg)")
     }
     check(allRight, "right-edge dip = +roll at every hold pitch (nose down included)")
+}
+
+
+// MARK: - Terrain engine: surface physics on the test park
+
+print("--- terrain: test park")
+let tp = Course.testPark
+let tpIssues = ParkSpec.testPark.validate()
+check(tpIssues.isEmpty, "test park validates (\(tpIssues.count) issues) \(tpIssues.prefix(4))")
+check(ParkSpec.auroraPeak.validate().isEmpty, "Aurora Peak validates \(ParkSpec.auroraPeak.validate().prefix(4))")
+do {
+    let kinds = Set(tp.shapes.map(\.kind))
+    check(kinds.count == TerrainKind.allCases.count - 1, "test park has every terrain kind but `drop` (\(kinds.count))")
+    let styles = Set(tp.rails.map(\.style))
+    check(styles.count == RailStyle.allCases.count, "test park has every rail style (\(styles.map(\.rawValue).sorted()))")
+    check(tp.featureLines.count >= 40, "test park: \(tp.featureLines.count) features, \(tp.routes.count) routes, \(tp.props.count) props")
+    // Height field sanity over the whole park: finite, no unintended cliffs.
+    var worst = 0.0, bad = 0
+    var z = 0.0
+    while z > tp.finishZ {
+        var x = -tp.halfWidth
+        while x <= tp.halfWidth {
+            let s = tp.surface(x: x, z: z)
+            if !s.height.isFinite || !s.normal.x.isFinite || !s.normal.y.isFinite { bad += 1 }
+            if s.kicker == nil && !s.legacy { worst = max(worst, s.steepness) }
+            x += 0.7
+        }
+        z -= 0.7
+    }
+    check(bad == 0 && worst < rad(87), String(format: "surface finite everywhere, steepest analytic slope %.1f° (< 87°)", deg(worst)))
+    // Spatial hash agrees with brute force.
+    var mismatch = 0
+    var rng = SeededRandom(seed: 5)
+    for _ in 0..<4000 {
+        let x = rng.range(-36, 36), z = rng.range(tp.finishZ, 0)
+        let brute = tp.shapes.reduce(0.0) { $0 + $1.height(x: x, z: z) } + tp.mounds.reduce(0.0) { $0 + $1.height(x: x, z: z) }
+        if abs(brute - tp.terrainRelHeight(x: x, z: z)) > 1e-9 { mismatch += 1 }
+    }
+    check(mismatch == 0, "spatial hash matches brute-force heights (\(mismatch) mismatches)")
+    // Analytic gradients agree with finite differences on shapes.
+    var gradErr = 0.0
+    for sh in tp.shapes {
+        for _ in 0..<300 {
+            let x = rng.range(sh.minX, sh.maxX), z = rng.range(sh.minZ, sh.maxZ)
+            let e = sh.eval(x: x, z: z)
+            guard abs(e.hx) + abs(e.hz) < 6 else { continue }
+            let d = 1e-5
+            let fx = (sh.height(x: x + d, z: z) - sh.height(x: x - d, z: z)) / (2 * d)
+            let fz = (sh.height(x: x, z: z + d) - sh.height(x: x, z: z - d)) / (2 * d)
+            gradErr = max(gradErr, abs(fx - e.hx) + abs(fz - e.hz))
+        }
+    }
+    check(gradErr < 2e-3, String(format: "analytic shape gradients match finite differences (max err %.1e)", gradErr))
+    // Render sampling helper.
+    let ml = tp.meshLines(minX: -36, maxX: 36, minZ: -520, maxZ: -370)
+    let g = tp.sampleHeights(xs: ml.xs, zs: ml.zs)
+    check(ml.xs.count > 72 && g.heights.count == ml.zs.count && g.heights.allSatisfy { $0.count == ml.xs.count && $0.allSatisfy(\.isFinite) },
+          "meshLines/sampleHeights: \(ml.xs.count) x \(ml.zs.count) adaptive grid over the pipe")
+}
+
+/// Runs `sim` for up to `seconds`, `control` sets the steer (-1...1) / events
+/// each frame and can stop the run by returning false.
+struct TraceSample { var p: Vec3; var v: Double; var state: RiderState; var steep: Double; var wall: Double; var big: Bool }
+func runTrace(_ sim: GameSim, seconds: Double,
+              control: (GameSim, inout SimInput, inout Double) -> Bool) -> (s: [TraceSample], events: [String], finite: Bool) {
+    var input = SimInput()
+    input.gravity = hold
+    var out: [TraceSample] = []
+    var evs: [String] = []
+    var finite = true
+    var roll = 0.0
+    var steerCmd = 0.0
+    for _ in 0..<Int(seconds * 60) {
+        input.events = []
+        if !control(sim, &input, &steerCmd) { break }
+        if sim.isGrinding { roll -= sim.balance * 0.25; input.gravity = tilt(roll) } else {
+            roll = 0
+            input.gravity = tilt(GameSim.tiltForSteer(clamp(steerCmd, -1, 1)))
+        }
+        evs += sim.step(realDt: frame, input: input).map(evName)
+        let p = sim.position
+        if !(p.x.isFinite && p.y.isFinite && p.z.isFinite && sim.speed.isFinite && sim.velocity.x.isFinite
+             && sim.heading.isFinite && sim.surfaceUp.y.isFinite) { finite = false; break }
+        out.append(TraceSample(p: p, v: sim.speed, state: sim.state, steep: sim.surfaceSteepness, wall: sim.onTransition,
+                               big: sim.isBigAir))
+    }
+    return (out, evs, finite)
+}
+func shape(_ id: String) -> TerrainShape { tp.shapes.first { $0.id == id }! }
+func rail(_ id: String) -> Rail { tp.rails.first { $0.id == id }! }
+
+print("--- terrain: speed & energy")
+do {
+    func gain(x: Double, z: Double) -> Double {
+        let sim = GameSim(course: tp)
+        sim.debugPlace(x: x, z: z, speed: 15)
+        let r = runTrace(sim, seconds: 1.0) { _, _, _ in true }
+        return (r.s.last?.v ?? 0) - 15
+    }
+    let steep = gain(x: 0, z: -640), cruisy = gain(x: 8, z: -8), flats = gain(x: 0, z: -1030)
+    check(steep > cruisy + 0.8 && cruisy > flats + 0.8,
+          String(format: "speed gain over 1 s: 26° %+.2f > 15° %+.2f > 7° %+.2f m/s", steep, cruisy, flats))
+    // Plain 15° snow on the test park rides exactly like the classic run.
+    let a = GameSim(course: tp), b = GameSim(course: .classic)
+    a.debugPlace(x: 8, z: -5, speed: 14)
+    b.debugPlace(x: 8, z: -5, speed: 14)
+    var same = true
+    for i in 0..<40 {
+        var inp = SimInput()
+        inp.gravity = tilt(i < 20 ? 6 : -4)
+        a.step(realDt: frame, input: inp)
+        b.step(realDt: frame, input: inp)
+        if abs(a.position.x - b.position.x) > 1e-9 || abs(a.speed - b.speed) > 1e-9 || abs(a.heading - b.heading) > 1e-12 { same = false }
+    }
+    check(same, "plain 15° snow: steering + speed identical to the classic model")
+
+    // Energy: climbing a wall (no tuck, no steering) can never add speed.
+    let sim = GameSim(course: tp)
+    sim.debugPlace(x: 12, z: -957, speed: 14, heading: 1.15)
+    let g = GameSim.gravityAccel, ca = cos(tp.slopeAngle), sa = sin(tp.slopeAngle)
+    var worstGain = -1e9
+    var climbed = 0.0
+    var prev: (e: Double, h: Double)?
+    let r = runTrace(sim, seconds: 2.5) { s, _, steer in
+        steer = s.onTransition > 0.05 ? 0 : 1
+        return s.state == .riding
+    }
+    for smp in r.s where smp.state == .riding {
+        let h = smp.p.y * ca + smp.p.z * sa
+        let e = 0.5 * smp.v * smp.v + g * h
+        if let p = prev, h > p.h + 1e-4, smp.wall > 0.05 { worstGain = max(worstGain, e - p.e); climbed += h - p.h }
+        prev = (e, h)
+    }
+    check(climbed > 1 && worstGain <= 1e-6, String(format: "energy: climbing %.1f m up the quarterpipe never gains energy (worst step %+.2e J/kg)", climbed, worstGain))
+}
+
+print("--- terrain: halfpipe")
+do {
+    let pipe = shape("b-pipe")
+    let floorY = { (z: Double) in tp.groundHeight(x: pipe.x, z: z) }
+    let sim = GameSim(course: tp)
+    let start = pipe.point(s: 32, t: 0)
+    sim.debugPlace(x: start.x, z: start.z, speed: 15)
+    var phase = 0, airs = 0, wasAir = false
+    var maxRise = 0.0
+    var landedIn = 0
+    var landX: [Double] = []
+    var bigAirs = 0
+    let r = runTrace(sim, seconds: 9) { s, _, steer in
+        if s.state == .air && !wasAir { airs += 1; if s.isBigAir { bigAirs += 1 } }
+        if s.state == .riding && wasAir {
+            landX.append(s.position.x)
+            if abs(s.position.x - pipe.x) < 6 + 4.8 { landedIn += 1 }
+        }
+        wasAir = s.state == .air
+        maxRise = max(maxRise, s.position.y - floorY(s.position.z))
+        // Alternate walls: aim at the next wall until you're up it, then let go.
+        if s.state == .riding {
+            if s.onTransition > 0.3 { steer = 0 } else {
+                let side: Double = phase % 2 == 0 ? -1 : 1
+                steer = side
+                if (s.position.x - pipe.x) * side > 3 { phase += 0 }
+            }
+            if s.onTransition > 0.3 && s.surfaceUp.x * (phase % 2 == 0 ? -1 : 1) < 0 { }
+        }
+        if s.state == .air && s.velocity.y < 0 { phase = airs }   // next wall after each air
+        return s.state != .bailed && s.position.z > pipe.minZ + 25
+    }
+    check(r.finite, "halfpipe: no NaN")
+    check(maxRise > 4.0, String(format: "halfpipe: rode up the wall to %.1f m above the floor", maxRise))
+    check(bigAirs >= 1 && r.events.contains("kickerLaunch") && r.events.contains("slowMoStart"),
+          "halfpipe: aired out of the coping as a big air (\(airs) airs, \(bigAirs) big)")
+    check(!r.events.contains("bail") && landedIn >= 1,
+          "halfpipe: air came back down into the pipe (landed at x \(landX.map { Int($0) }))")
+}
+
+print("--- terrain: quarterpipe, spine, ball, bowl, wallride, cliff")
+do {
+    let qp = shape("d-qp")
+    let sim = GameSim(course: tp)
+    sim.debugPlace(x: qp.x - 10, z: qp.z + 14, speed: 14, heading: 1.15)
+    var landX: Double?
+    var landSteep = 0.0
+    var big = false
+    var wasAir = false
+    var t = 0.0
+    let r = runTrace(sim, seconds: 9) { s, _, steer in
+        t += frame
+        if landX == nil { steer = s.onTransition > 0.05 || s.state == .air ? 0 : 1 } else { steer = 0 }
+        if s.isBigAir { big = true }
+        if wasAir && s.state == .riding && landX == nil { landX = s.position.x; landSteep = s.surfaceSteepness; t = 0 }
+        wasAir = s.state == .air
+        return s.state != .bailed && (landX == nil || t < 1.0)
+    }
+    let run = 3.92
+    check(r.finite && big && !r.events.contains("bail"), "quarterpipe: big air off the coping, no bail")
+    check(landX.map { $0 > qp.x && $0 < qp.x + run } ?? false && landSteep > rad(15),
+          String(format: "quarterpipe: air lands back on the transition (x %.1f on %.0f°, transition %.1f...%.1f)", landX ?? .nan,
+                 deg(landSteep), qp.x, qp.x + run))
+    check(r.s.last.map { $0.p.x < (landX ?? 0) - 1 && $0.state == .riding } ?? false, "quarterpipe: rides back down off the wall")
+}
+do {
+    let sp = shape("d-spine")
+    let sim = GameSim(course: tp)
+    sim.debugPlace(x: sp.x, z: sp.z + 16, speed: 15)
+    var tookOff: Double?, landed: Double?
+    var wasAir = false
+    let r = runTrace(sim, seconds: 8) { s, _, _ in
+        if s.state == .air && !wasAir && tookOff == nil { tookOff = s.position.z }
+        if s.state == .riding && wasAir && landed == nil { landed = s.position.z }
+        wasAir = s.state == .air
+        return s.state != .bailed && s.position.z > sp.z - 25
+    }
+    let far = sp.z - sp.localBounds.sHi
+    check(r.finite && !r.events.contains("bail") && (tookOff.map { abs($0 - sp.z) < 1.5 } ?? false)
+          && (landed.map { $0 < sp.z && $0 > far } ?? false),
+          String(format: "spine transfer: takes off at the ridge (z %.1f vs %.1f) and lands on the far side (z %.1f)", tookOff ?? .nan, sp.z, landed ?? .nan))
+}
+do {
+    let b = shape("d-ball")
+    let sim = GameSim(course: tp)
+    sim.debugPlace(x: b.x, z: b.z + 14, speed: 10)
+    var top = -1e9
+    let r = runTrace(sim, seconds: 4) { s, _, _ in
+        top = max(top, s.position.y - tp.baseHeight(atZ: s.position.z))
+        return s.state != .bailed && s.position.z > b.z - 16
+    }
+    check(r.finite && !r.events.contains("bail") && top > 3.0 && (r.s.last?.p.z ?? 0) <= b.z - 15,
+          String(format: "ball: ride up and over it (peak %.1f m) and away clean", top))
+}
+do {
+    let bowl = shape("d-bowl")
+    let sim = GameSim(course: tp)
+    let entry = bowl.point(s: -12, t: 0)
+    sim.debugPlace(x: entry.x, z: entry.z, speed: 11)
+    var wallTime = 0.0
+    var t = 0.0
+    let r = runTrace(sim, seconds: 10) { s, _, steer in
+        t += frame
+        steer = s.state == .riding ? (Int(t / 1.6) % 2 == 0 ? 0.9 : -0.9) : 0
+        if s.onTransition > 0.5 { wallTime += frame }
+        return s.state != .bailed && s.position.z > bowl.minZ
+    }
+    check(r.finite && !r.events.contains("bail"), "bowl: carving the bowl for \(Int(t)) s, no NaN, no bail")
+    check(wallTime > 0.4, String(format: "bowl: carved its walls (%.1f s on the wall)", wallTime))
+}
+do {
+    let w = shape("d-wallride")
+    let sim = GameSim(course: tp)
+    sim.debugPlace(x: w.x + 4, z: w.z + 24, speed: 15, heading: -0.3)
+    var onWallFrom: Double?, onWallTo = 0.0
+    var maxH = 0.0
+    let r = runTrace(sim, seconds: 4) { s, _, steer in
+        let h = s.position.y - tp.baseHeight(atZ: s.position.z)
+        maxH = max(maxH, h)
+        if s.onTransition > 0.5 && s.state == .riding {
+            if onWallFrom == nil { onWallFrom = s.position.z }
+            onWallTo = s.position.z
+        }
+        // Ride at it at a shallow angle, then let it carry you along.
+        steer = s.onTransition > 0.15 ? 0 : -0.3
+        return s.state != .bailed && s.position.z > w.minZ - 10
+    }
+    let traverse = (onWallFrom ?? 0) - onWallTo
+    check(r.finite && !r.events.contains("bail") && maxH > 1.5 && traverse > 6,
+          String(format: "wallride: traversed %.1f m along the wall, up to %.1f m high, no bail", traverse, maxH))
+}
+do {
+    let c = shape("c-cliff")
+    func drop(speed: Double) -> (vn: Double, quality: String, big: Bool, finite: Bool) {
+        let sim = GameSim(course: tp)
+        sim.debugPlace(x: c.x, z: c.z + 6, speed: speed)
+        var big = false
+        var q = ""
+        let r = runTrace(sim, seconds: 5) { s, _, _ in
+            if s.isBigAir { big = true }
+            return s.state == .riding || s.state == .air
+        }
+        for (i, e) in r.events.enumerated() where e == "land" { q = i < r.events.count ? e : "" }
+        if r.events.contains("bail") { q = "bail" }
+        return (sim.lastLandingNormalSpeed, q, big, r.finite)
+    }
+    let slow = drop(speed: 9), fast = drop(speed: 26)
+    check(slow.finite && fast.finite && slow.quality == "land" && slow.vn < GameSim.hardNormalSpeed,
+          String(format: "cliff drop at 9 m/s: lands on the steep landing (vn %.1f)", slow.vn))
+    check(fast.vn > slow.vn, String(format: "cliff drop: overshooting the landing at 26 m/s hits harder (vn %.1f vs %.1f)", fast.vn, slow.vn))
+    check(slow.big || fast.big, "cliff drop: a big drop opens the toss window")
+}
+
+print("--- terrain: rails in 3D")
+func grindTrace(_ rl: Rail, speed: Double = 14, pop: Bool = true) -> (s: [TraceSample], events: [String], finite: Bool, sim: GameSim) {
+    let sim = GameSim(course: tp)
+    let t0 = rl.tangent(at: 0)
+    let h0 = atan2(t0.x, -t0.z)
+    let back = 7.0
+    sim.debugPlace(x: rl.start.x - sin(h0) * back, z: rl.start.z + cos(h0) * back, speed: speed, heading: h0)
+    var lifted = !pop
+    let r = runTrace(sim, seconds: 5) { s, inp, steer in
+        steer = 0
+        let d = hypot(s.position.x - rl.start.x, s.position.z - rl.start.z)
+        if !lifted && s.state == .riding && d < s.speed * 0.32 { inp.events = [.lift]; inp.liftStrength = 1; lifted = true }
+        return s.state != .bailed && !(s.state == .riding && lifted && s.position.z < rl.end.z - 6)
+    }
+    return (r.s, r.events, r.finite, sim)
+}
+do {
+    let cr = rail("r-c")
+    let g = grindTrace(cr)
+    let grinding = g.s.filter { $0.state == .grind }
+    var worst = 0.0
+    for smp in grinding.dropFirst(12) { worst = max(worst, cr.closestPlan(x: smp.p.x, z: smp.p.z).dist) }
+    let turned = grinding.count > 2 ? abs(atan2(grinding.last!.p.x - grinding[grinding.count - 3].p.x,
+                                                -(grinding.last!.p.z - grinding[grinding.count - 3].p.z))) : 0
+    check(g.finite && g.events.contains("railLock") && !g.events.contains("bail") && worst < 0.03 && turned > 0.6,
+          String(format: "C-rail: slide follows the curve (max %.3f m off, turned %.0f°)", worst, deg(turned)))
+}
+do {
+    let rb = rail("r-rainbow")
+    let g = grindTrace(rb)
+    let ys = g.s.filter { $0.state == .grind }.map(\.p.y)
+    let peak = ys.max() ?? 0
+    check(g.events.contains("railLock") && !g.events.contains("bail") && peak > rb.maxY - 0.05 && peak > (ys.last ?? 0) + 0.5,
+          String(format: "rainbow: up and over the arc (%.2f -> %.2f -> %.2f)", ys.first ?? .nan, peak, ys.last ?? .nan))
+}
+do {
+    let pj = rail("r-pole")
+    let g = grindTrace(pj, speed: 12, pop: false)
+    let ys = g.s.filter { $0.state == .grind }.map { $0.p.y - tp.baseHeight(atZ: $0.p.z) }
+    check(g.events.contains("railLock") && !g.events.contains("bail") && (ys.max() ?? 0) > 0.8,
+          String(format: "pole jam: ride onto the low end and up it (top %.2f m)", ys.max() ?? .nan))
+}
+do {
+    var ok = 0
+    var names: [String] = []
+    for id in ["r-box", "r-flat", "r-down", "r-kink", "r-dfd", "r-s", "r-ledge", "r-tube", "r-log", "r-gap"] {
+        let rl = rail(id)
+        let g = grindTrace(rl, pop: rl.style != .box)
+        if g.finite && g.events.contains("railLock") && g.events.contains("railExit") && !g.events.contains("bail") { ok += 1 } else { names.append(id) }
+    }
+    check(ok == 10, "every other rail style locks on and slides off clean (\(ok)/10) \(names)")
+    // Gap rail: the ditch under it doesn't swallow you while sliding.
+    let gr = rail("r-gap")
+    let g = grindTrace(gr)
+    let low = g.s.filter { $0.state == .grind }.map { $0.p.y - tp.groundHeight(x: $0.p.x, z: $0.p.z) }.max() ?? 0
+    check(low > 1.5, String(format: "gap rail: slides over the ditch (%.1f m above its floor)", low))
+}
+
+print("--- terrain: respawn & bots")
+do {
+    // Bail anywhere: you come back on clear snow uphill, never inside a feature.
+    var bad: [String] = []
+    for f in tp.featureLines {
+        let p = tp.respawnPoint(bailX: f.x, z: f.zEnd - 2, last: f)
+        if !tp.isClearSpot(x: p.x, z: p.z) && p.z < tp.startZ { bad.append(f.id) }
+        if p.z < f.zStart - 1 { bad.append(f.id + "<") }
+    }
+    check(bad.isEmpty, "respawn before every test-park feature lands on clear snow uphill of it \(bad.prefix(5))")
+}
+do {
+    func routePlan(_ c: Course, _ id: String) -> [FeatureLine] {
+        var out: [FeatureLine] = []
+        for f in c.features(onRoute: id) where f.kind != .terrain && !out.contains(where: { abs($0.zStart - f.zStart) < 1 }) { out.append(f) }
+        return out.sorted { $0.zStart > $1.zStart }
+    }
+    let jumps = parkBot(plan: routePlan(tp, "jumps"), course: tp, route: "jumps", verbose: CommandLine.arguments.contains("-v"))
+    check(jumps.finished && jumps.bails == 0, "test park jump route bot: finished clean (\(jumps.launches.count) launches, bails \(jumps.bailReasons))")
+    let jibs = parkBot(plan: routePlan(tp, "jibs"), course: tp, route: "jibs", verbose: CommandLine.arguments.contains("-v"))
+    check(jibs.finished && jibs.grinds.count >= 8, "test park jib route bot: finished, \(jibs.grinds.count) grinds (\(jibs.grinds)) bails \(jibs.bailReasons)")
+}
+do {
+    // Fuzz the whole test park: random steering / pops / tucks for a full run.
+    var rng = SeededRandom(seed: 2024)
+    var allOK = true
+    var finished = 0
+    for run in 0..<6 {
+        let sim = GameSim(course: tp)
+        sim.debugPlace(x: rng.range(-20, 20), z: -2, speed: 13)
+        var input = SimInput()
+        var steerT = 0.0
+        var steerV = 0.0
+        for _ in 0..<(60 * 150) {
+            steerT -= frame
+            if steerT <= 0 { steerT = rng.range(0.3, 2.0); steerV = rng.range(-1, 1) }
+            input.events = rng.unit() < 0.01 ? [.lift] : []
+            input.liftStrength = rng.unit()
+            input.gravity = tilt(GameSim.tiltForSteer(steerV), pitch: rng.unit() < 0.5 ? 0 : rng.range(-15, 20))
+            sim.step(realDt: frame, input: input)
+            let p = sim.position
+            if !(p.x.isFinite && p.y.isFinite && p.z.isFinite && sim.speed.isFinite) || abs(p.x) > tp.halfWidth + 1 {
+                allOK = false
+                print("   fuzz run \(run) broke at", p, sim.state)
+                break
+            }
+            if sim.state == .finished { finished += 1; break }
+        }
+    }
+    check(allOK, "test park fuzz: 6 random full runs stay finite and in bounds (\(finished) reached the finish)")
 }
 
 print(failures == 0 ? "\nALL PASS" : "\n\(failures) FAILURE(S)")
