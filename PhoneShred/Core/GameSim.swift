@@ -71,7 +71,7 @@ final class GameSim {
     /// Degrees of side tilt ignored around level (sensor noise, hand tremor).
     static let steerDeadzone = 1.8
     /// Degrees of side tilt (after the deadzone) for full lock.
-    static let steerFullTilt = 20.0
+    static let steerFullTilt = 15.0
     /// 0 = linear, 1 = pure cubic. Small tilts give small corrections.
     static let steerExpo = 0.3
     /// Low-pass on the steering input (1/s). High = responsive, still kills jitter.
@@ -84,8 +84,8 @@ final class GameSim {
     /// Extra swing speed when going edge to edge (snappy transitions).
     static let edgeSwitchBoost = 1.35
     /// Steering assist: input above this (0...1) turns the assist fully off.
-    static let assistReleaseSteer = 0.45
-    static let assistStrength = 0.6
+    static let assistReleaseSteer = 0.25
+    static let assistStrength = 0.4
 
     // MARK: Tuning — speed
     static let startSpeed = 13.0
@@ -135,10 +135,12 @@ final class GameSim {
     /// Coyote time after leaving a kicker lip / rail end where a pop still counts.
     static let lipCoyote = 0.15
     static let railCoyote = 0.18
+    /// Degrees of lean on a rail before you stack it.
+    static let railStackLimit = 30.0
     static let railPopMinVy = 3.2
     static let railPopMaxVy = 5.6
     /// Riding into a rail: this long (real s) to still pop onto it.
-    static let railLatePopGrace = 0.12
+    static let railLatePopGrace = 0.3
 
     // MARK: Tuning — air
     static let hangBand = 2.0          // |vy| (m/s) where gravity eases off near the apex
@@ -152,6 +154,38 @@ final class GameSim {
     static let regripKicker = 0.55
     static let regripOllie = 0.35
     static let regripRamp = 0.25
+
+    // MARK: Tuning — surface physics (pipes, walls, shapes, pitched runs)
+    /// Wall blend (steepness relative to the run's base surface): below
+    /// `wallStart` steering works as on the run; by `wallFull` tilt carves
+    /// relative to the surface and gravity turns you down the fall line.
+    static let wallStart = rad(10)
+    static let wallFull = rad(35)
+    /// Turn rate (rad/s) at full tilt on a wall.
+    static let wallCarveRate = 2.4
+    /// Longest move (m along the surface) per physics substep over shapes.
+    static let substepLength = 0.25
+    /// Leave the surface when your ballistic path ends up this far (m, along the
+    /// normal) above it within one substep.
+    static let takeoffSeparation = 0.004
+    /// Speed into a face (m/s along its normal) that slams you when the surface
+    /// also turns more than 25° in one substep (no transition).
+    static let slamImpactSpeed = 8.5
+    /// Vert assist: takeoffs off pipe / quarterpipe / bowl walls steeper than this
+    /// lose their outward drift (you come back into the transition)...
+    static let vertAssistSteepness = rad(62)
+    /// ...and keep this much (m/s) drift back toward the middle.
+    static let vertAssistInward = 0.4
+    /// Vert air height cap (m above the coping): airs up to `vertAirKnee` are
+    /// untouched; above it the height is compressed softly toward `vertAirMax`, so
+    /// more speed / a pop still goes higher but a hard-carved 18° pipe can't throw
+    /// you 8-10 m out (2.2 m natural -> 2.2, 4 -> 3.3, 8 -> 4.3, 12 -> 4.5).
+    static let vertAirKnee = 2.2
+    static let vertAirMax = 4.6
+    /// Big-air rule (see `isBigLaunch`).
+    static let bigAirMinSteepness = rad(20)
+    static let bigAirTime = 0.85
+    static let dropAirTime = 1.2
 
     // MARK: Tuning — combos
     static let comboWindow = 6.0
@@ -174,7 +208,7 @@ final class GameSim {
     private(set) var popups: [Popup] = []
     private(set) var countdown = 3.5
     private(set) var hint: String?
-    private(set) var balance = 0.0          // degrees, ±25 = stack it
+    private(set) var balance = 0.0          // degrees, ±railStackLimit = stack it
     private(set) var tricksLanded = 0
     private(set) var bestTrick: (name: String, points: Int)?
     private(set) var ridingSwitch = false
@@ -227,6 +261,22 @@ final class GameSim {
     /// The feature you're on / just launched off (respawn target after a bail).
     private(set) var lastFeature: FeatureLine?
 
+    // MARK: Surface outputs (rider orientation, camera)
+    /// Board's forward direction in the slope frame (unit): along the surface on
+    /// the snow (so it pitches up a pipe wall), along the rail while grinding,
+    /// along the velocity in the air.
+    private(set) var boardForward = Vec3(0, 0, -1)
+    /// Angle (radians) between the surface under you and the run's base surface:
+    /// 0 on plain snow (whatever the pitch), ~1.45 on a pipe's coping.
+    private(set) var surfaceSteepness = 0.0
+    /// 0...1: how much you're riding a wall (gravity turns you, tilt carves
+    /// relative to the surface). 0 on normal snow. Cameras can pull back on it.
+    private(set) var onTransition = 0.0
+    /// The feature you're on / launched off / grinding (nil on plain snow).
+    private(set) var currentFeature: FeatureLine?
+    /// In a big air (kicker-style: toss window and slow-mo). See `isBigLaunch`.
+    var isBigAir: Bool { state == .air && airKind == .kicker }
+
     var grabsAllowed: Bool {
         guard state == .air else { return false }
         switch trickPhase {
@@ -243,18 +293,7 @@ final class GameSim {
     }
 
     // Private
-    private var steerFrame = TiltFrame(gravity: Vec3(0, -0.7, -0.7)) {
-        didSet { rollBias = 0; pitchBias = 0 }
-    }
-    /// Slow auto-recenter: the neutral drifts toward how you naturally hold the
-    /// phone while riding straight, but never while you're carving on purpose.
-    private(set) var rollBias = 0.0
-    private(set) var pitchBias = 0.0
-    static let recenterTimeRoll = 4.0
-    static let recenterTimePitch = 7.0
-    static let recenterRollLimit = 6.0
-    static let recenterPitchLimit = 8.0
-    static let recenterRateLimit = 0.52   // rad/s
+    private var steerFrame = TiltFrame(gravity: Vec3(0, -0.7, -0.7))
     private var clock = 0.0
     private var nextPopupID = 0
     private(set) var frameEvents: [FeelEvent] = []
@@ -307,6 +346,11 @@ final class GameSim {
     private var terrainTakeoffVy = 0.0
     /// Heading the air control treats as "straight" (a hip's sideways throw).
     private var airHeadingBias = 0.0
+    /// The buffered lift is a wall pop (fires at the coping) rather than a kicker pop.
+    private var lipPopOnTerrain = false
+    /// Transition air (vert assist): no air steering, so it comes back in.
+    private var airNoSteer = false
+    private var stuckTimer = 0.0
 
     private struct GrindState {
         var railIndex = 0
@@ -320,6 +364,11 @@ final class GameSim {
         var drift = 0.0
         var time = 0.0
         var phase = 0.0
+        /// Arc length along the rail, travel direction (+1 = start -> end) and
+        /// plan offset from the rail's centre line (decays as you lock on).
+        var s = 0.0
+        var dirSign = 1.0
+        var offset = 0.0
     }
 
     init(course: Course = .standard, settings: SimSettings = SimSettings()) {
@@ -358,6 +407,8 @@ final class GameSim {
         lastFeature = nil
         lastLandingSpot = .none
         lastLandingNormalSpeed = 0
+        currentFeature = nil
+        boardForward = Vec3(0, 0, -1)
     }
 
     private func resetFeel() {
@@ -389,6 +440,11 @@ final class GameSim {
         terrainCoyoteUntil = -10
         surfacePitch = 0
         surfaceUp = .unitY
+        lipPopOnTerrain = false
+        airNoSteer = false
+        stuckTimer = 0
+        onTransition = 0
+        surfaceSteepness = 0
     }
 
     /// Test / debug hook: drop the rider onto the run already riding.
@@ -563,25 +619,18 @@ final class GameSim {
             authority = regripTimer > Self.regripRamp ? 0 : 1 - regripTimer / Self.regripRamp
         }
         if input.inFreefall { authority = 0 }
-        // Tested on device: positive roll needs to steer left.
+        // Right edge dipped = positive roll = carve right. No auto-recenter here:
+        // a drifting neutral made gentle carves "unwind" into the opposite turn.
         let rawRoll = steerFrame.roll(input.gravity)
         let rawPitch = steerFrame.pitch(input.gravity)
-        if state == .riding && authority >= 1 {
-            let rate = input.rotationRate.length
-            let calm = max(0, 1 - rate / Self.recenterRateLimit)
-            let wr = max(0, 1 - abs(rawRoll - rollBias) / Self.recenterRollLimit) * calm
-            let wp = max(0, 1 - abs(rawPitch - pitchBias) / Self.recenterPitchLimit) * calm
-            rollBias += (rawRoll - rollBias) * min(1, realDt / Self.recenterTimeRoll) * wr
-            pitchBias += (rawPitch - pitchBias) * min(1, realDt / Self.recenterTimePitch) * wp
-        }
-        var roll = -(rawRoll - rollBias)
+        var roll = rawRoll
         if settings.invertSteer { roll = -roll }
         let target = Self.steerCurve(roll: roll, sensitivity: settings.sensitivity) * authority
         steer = approach(steer, target, rate: Self.steerFilterRate, dt: realDt)
         steerInput = steer
 
         // Nose down (pitch negative) = tuck, nose up = brake.
-        let pitch = -(rawPitch - pitchBias)
+        let pitch = -rawPitch
         let p = abs(pitch) < 4 ? 0 : (pitch - 4 * (pitch > 0 ? 1 : -1))
         let leanTarget = clamp(p / 16, -1, 1) * authority
         lean = approach(lean, leanTarget, rate: 12, dt: realDt)
@@ -601,6 +650,38 @@ final class GameSim {
         }
     }
 
+    /// Unit tangent of the surface along plan heading `h` (slope frame).
+    private func surfaceDir(_ h: Double, _ sp: SurfacePoint) -> Vec3 {
+        let px = sin(h), pz = -cos(h)
+        return Vec3(px, sp.hx * px + sp.hz * pz, pz).normalized
+    }
+
+    /// Frame-space gravity (true, unscaled).
+    private var frameGravity: Vec3 {
+        Vec3(0, -Self.gravityAccel * cos(course.slopeAngle), -Self.gravityAccel * sin(course.slopeAngle))
+    }
+
+    /// Plan heading of the fall line on a surface (where gravity pulls you along it).
+    private func fallLineHeading(_ sp: SurfacePoint) -> Double {
+        let G = frameGravity
+        let gt = G - sp.normal * G.dot(sp.normal)
+        guard hypot(gt.x, gt.z) > 1e-6 else { return heading }
+        return atan2(gt.x, -gt.z)
+    }
+
+    /// Angle between the surface and the run's base surface under it (0 on plain
+    /// snow, whatever the run's pitch).
+    private func relSteepness(_ sp: SurfacePoint, z: Double) -> Double {
+        acos(clamp(sp.normal.dot(course.baseNormal(atZ: z)), -1, 1))
+    }
+
+    /// Plain snow on the frame-flat run, legacy mounds and kicker ramps ride the
+    /// original (tuned) model: horizontal speed, terrain slope as a climb term.
+    /// Analytic shapes and pitched sections ride the full surface model.
+    private func ridesLegacy(_ sp: SurfacePoint, onKicker: Bool) -> Bool {
+        onKicker || (sp.shape == nil && abs(course.baseSlope(atZ: position.z)) < 1e-9)
+    }
+
     private func updateRiding(_ dt: Double, _ realDt: Double, _ input: SimInput) {
         updateRegrip(realDt, input)
         readSteering(input, realDt)
@@ -608,6 +689,13 @@ final class GameSim {
 
         let onKickerIndex = course.kickerIndex(atX: position.x, z: position.z)
         let onKicker = onKickerIndex.map { course.kickers[$0] }
+        var sp = course.surface(x: position.x, z: position.z)
+        let legacy = ridesLegacy(sp, onKicker: onKicker != nil)
+        let shape = sp.shape.map { course.shapes[$0] }
+        let steepRel = relSteepness(sp, z: position.z)
+        let wallK = legacy ? 0 : smoothstep(Self.wallStart, Self.wallFull, steepRel)
+        onTransition = wallK
+        surfaceSteepness = steepRel
 
         for e in input.events {
             switch e {
@@ -615,11 +703,17 @@ final class GameSim {
                 if onKicker != nil {
                     // Pop timing forgiveness: remember it, it fires at the lip.
                     lipPopBuffer = (clock, input.liftStrength)
+                    lipPopOnTerrain = false
                 } else if let rc = railContact {
                     railContact = nil
                     yawAtTakeoff = input.yawSinceLift
                     snapToRail(rc.index, yaw: 0, late: true)
                     return
+                } else if let s = shape, s.kind.vertAssist, steepRel > rad(35),
+                          surfaceDir(heading, sp).y > 0.25 {
+                    // Climbing a pipe / quarterpipe wall: the pop fires at the coping.
+                    lipPopBuffer = (clock, input.liftStrength)
+                    lipPopOnTerrain = true
                 } else {
                     ollie(strength: input.liftStrength, input: input)
                     return
@@ -629,6 +723,13 @@ final class GameSim {
             default: break
             }
         }
+        // A buffered wall pop that never reached the coping: pop where you are.
+        if lipPopOnTerrain, let b = lipPopBuffer, clock - b.time > Self.lipPopEarly {
+            lipPopBuffer = nil
+            lipPopOnTerrain = false
+            ollie(strength: b.strength, input: input)
+            return
+        }
 
         // --- Steering: tilt picks which way the board points (level = straight
         // downhill). Response curve -> soft walls -> feature assist -> eased swing.
@@ -637,8 +738,9 @@ final class GameSim {
         target = applySoftWalls(target)
         target = applyAssist(target)
         // Banks (and the sloped sides of features) push you down their fall line,
-        // so riding up a berm turns you back across the hill.
-        if onKicker == nil && abs(grad.hx) > 0.08 {
+        // so riding up a berm turns you back across the hill. On real walls the
+        // gravity turn below takes over.
+        if legacy && onKicker == nil && abs(grad.hx) > 0.08 {
             target -= clamp(grad.hx * Self.bankSteer, -0.9, 0.9)
         }
         target = clamp(target, -Self.headingLimit, Self.headingLimit)
@@ -648,7 +750,25 @@ final class GameSim {
         let switching = heading * target < 0 && abs(target - heading) > 0.5
         let cap = Self.maxTurnSpeed * (switching ? Self.edgeSwitchBoost : 1) * dt
         delta = clamp(delta, -cap, cap)
-        heading += delta
+        if wallK > 0.001 {
+            // On walls, tilt carves (a turn rate, relative to the surface) instead
+            // of picking an absolute heading, and gravity swings you down the fall
+            // line: ride up a pipe wall and it brings you back down.
+            delta = delta * (1 - wallK) + wallK * steer * Self.wallCarveRate * dt
+            let d = surfaceDir(heading, sp)
+            let G = frameGravity
+            let gt = G - sp.normal * G.dot(sp.normal)
+            let lat = gt - d * gt.dot(d)
+            let L = lat.length
+            if L > 1e-6 {
+                let a = min(0.5, wallK * L / max(speed, 1.5) * dt)
+                let d2 = d * cos(a) + lat * (sin(a) / L)
+                if hypot(d2.x, d2.z) > 1e-6 {
+                    delta += remainder(atan2(d2.x, -d2.z) - heading, 2 * .pi)
+                }
+            }
+        }
+        heading = remainder(heading + delta, 2 * .pi)
         if dt > 0 {
             yawRate = approach(yawRate, delta / dt, rate: 20, dt: realDt)
         }
@@ -677,69 +797,168 @@ final class GameSim {
         let gs = Self.gravityAccel * sin(course.slopeAngle) * Self.groundGravityScale
         let downhill = cos(heading)
         let drag = lerp(Self.dragCoefficient, Self.tuckDragCoefficient, tuck)
-        var accel = gs * downhill - Self.rollingFriction - drag * speed * speed
-        accel += tuck * Self.tuckPush
+        let dir = surfaceDir(heading, sp)
+        // World rise per metre along the board (+ = climbing).
+        let rise = dir.y * cos(course.slopeAngle) + dir.z * sin(course.slopeAngle)
+        var accel = -Self.rollingFriction - drag * speed * speed
+        if legacy {
+            accel += gs * downhill
+            accel += tuck * Self.tuckPush
+        } else if rise < 0 {
+            // (Gravity itself is applied below, energy-exact, as you move.)
+            accel += tuck * Self.tuckPush
+        }
         accel -= skid * Self.brakeDecel
         accel -= abs(yawRate) * speed * Self.turnScrub
         accel -= wallDepth * 2.5
-        // Local terrain: climbing a roller / berm / step costs speed, dropping in pays
-        // it back. (Kicker ramps are left out: their launch is tuned on its own.)
-        if onKicker == nil {
-            let climb = grad.hx * sin(heading) - grad.hz * cos(heading)
+        if legacy && onKicker == nil {
+            // Local terrain: climbing a roller / berm / step costs speed, dropping in
+            // pays it back. (Kicker ramps are left out: their launch is tuned on its own.)
+            let climb = grad.hx * sin(heading) - (grad.hz + course.baseSlope(atZ: position.z)) * cos(heading)
             accel -= Self.gravityAccel * cos(course.slopeAngle) * climb * Self.terrainSlopeScale
         }
         // Below cruising speed you "push" harder, so you're back up to pace fast.
-        accel += Self.lowSpeedPush * clamp((18 - speed) / 5, 0, 1) * max(0, downhill)
+        let pushOK = legacy || rise < -0.05
+        if pushOK {
+            accel += Self.lowSpeedPush * clamp((18 - speed) / 5, 0, 1) * max(0, downhill)
+        }
         speed += accel * dt
-        if speed > Self.maxSpeed { speed = max(Self.maxSpeed, speed - 3 * dt) }
         speed = max(0, speed)
-        if downhill > 0.5 && speed < 9 && skid < 0.3 { speed = min(9, speed + 6 * dt) }
 
         let chatterTarget = clamp((abs(latAcc) - 18) / 30, 0, 1) * clamp(speed / Self.maxSpeed, 0, 1)
             + skid * clamp(speed / 15, 0, 1) * 0.8
         edgeChatter = approach(edgeChatter, clamp(chatterTarget, 0, 1), rate: 12, dt: realDt)
 
-        let prevX = position.x, prevZ = position.z
-        let yBefore = position.y
-        position.x += sin(heading) * speed * dt
-        position.z -= cos(heading) * speed * dt
-        keepInsideRun(&position, bounceHeading: true)
+        if legacy {
+            if speed > Self.maxSpeed { speed = max(Self.maxSpeed, speed - 3 * dt) }
+            if downhill > 0.5 && speed < 9 && skid < 0.3 { speed = min(9, speed + 6 * dt) }
 
-        // Kicker launch: we were on a ramp and just went past its lip.
-        if let k = onKicker, let ki = onKickerIndex, k.isPastLip(x: position.x, z: position.z) {
-            launch(from: k, index: ki, input: input)
-            return
-        }
-        let kickerHere = course.kicker(atX: position.x, z: position.z)
-        if kickerHere == nil { earlyToss = false }
+            let prevX = position.x, prevZ = position.z
+            let yBefore = position.y
+            position.x += sin(heading) * speed * dt
+            position.z -= cos(heading) * speed * dt
+            keepInsideRun(&position, bounceHeading: true)
 
-        // Rode straight into a steep face (the front of a step-up / landing): slam.
-        let moved = hypot(position.x - prevX, position.z - prevZ)
-        if kickerHere == nil && onKicker == nil && moved > 0.02 {
-            let rise = course.terrainHeight(x: position.x, z: position.z) - course.terrainHeight(x: prevX, z: prevZ)
-            if rise > 0.12 && rise / moved > Self.wallSlope {
-                position.x = prevX
-                position.z = prevZ
-                bail("Hit the wall", severity: 0.9)
+            // Kicker launch: we were on a ramp and just went past its lip.
+            if let k = onKicker, let ki = onKickerIndex, k.isPastLip(x: position.x, z: position.z) {
+                launch(from: k, index: ki, input: input)
                 return
             }
-        }
+            let kickerHere = course.kicker(atX: position.x, z: position.z)
+            if kickerHere == nil { earlyToss = false }
 
-        // Ground following. When the ground falls away faster than you'd fall
-        // (roller crest, knuckle, end of a deck) you leave it and fly.
-        let ground = course.groundHeight(x: position.x, z: position.z)
-        if dt > 0 {
-            let gAir = Self.gravityAccel * Self.airGravityScale * Self.airGravityProfile(groundVy) * cos(course.slopeAngle)
-            let yBall = yBefore + groundVy * dt - 0.5 * gAir * dt * dt
-            if ground < yBall - 0.004 && speed > 6 && kickerHere == nil {
-                takeOffNatural(y: yBall, vy: groundVy, input: input)
-                return
+            // Rode straight into a steep face (the front of a step-up / landing): slam.
+            let moved = hypot(position.x - prevX, position.z - prevZ)
+            if kickerHere == nil && onKicker == nil && moved > 0.02 {
+                let rise = course.terrainHeight(x: position.x, z: position.z) - course.terrainHeight(x: prevX, z: prevZ)
+                if rise > 0.12 && rise / moved > Self.wallSlope {
+                    position.x = prevX
+                    position.z = prevZ
+                    bail("Hit the wall", severity: 0.9)
+                    return
+                }
             }
-            groundVy = clamp((ground - yBefore) / dt, -25, 25)
+
+            // Ground following. When the ground falls away faster than you'd fall
+            // (roller crest, knuckle, end of a deck) you leave it and fly.
+            let ground = course.groundHeight(x: position.x, z: position.z)
+            if dt > 0 {
+                let gAir = Self.gravityAccel * Self.airGravityScale * Self.airGravityProfile(groundVy) * cos(course.slopeAngle)
+                let yBall = yBefore + groundVy * dt - 0.5 * gAir * dt * dt
+                if ground < yBall - 0.004 && speed > 6 && kickerHere == nil {
+                    takeOffNatural(y: yBall, vy: groundVy, input: input)
+                    return
+                }
+                groundVy = clamp((ground - yBefore) / dt, -25, 25)
+            }
+            position.y = ground
+            sp = course.surface(x: position.x, z: position.z)
+        } else {
+            // Full surface model: move along the 3D tangent in short substeps;
+            // gravity is applied from the height you actually gained or lost (so
+            // climbing can never add speed), and you leave the surface wherever it
+            // curves away faster than gravity would bend your path (lips, copings,
+            // crests, cliff edges).
+            earlyToss = false
+            let n = sp.shape != nil ? max(1, min(12, Int((speed * dt / Self.substepLength).rounded(.up)))) : 1
+            let h = dt / Double(n)
+            let ca = cos(course.slopeAngle), sa = sin(course.slopeAngle)
+            for _ in 0..<n {
+                let d0 = surfaceDir(heading, sp)
+                let vel = d0 * speed
+                let p0 = position
+                position.x += vel.x * h
+                position.z += vel.z * h
+                keepInsideRun(&position, bounceHeading: true)
+                let next = course.surface(x: position.x, z: position.z)
+                if h > 0 && next.kicker == nil && course.kickerIndex(atX: position.x, z: position.z) == nil {
+                    let gy = Self.gravityAccel * Self.airGravityScale * Self.airGravityProfile(vel.y) * ca
+                    let gz = Self.gravityAccel * Self.airGravityScale * sa
+                    let ball = Vec3(p0.x + vel.x * h, p0.y + vel.y * h - 0.5 * gy * h * h, p0.z + vel.z * h - 0.5 * gz * h * h)
+                    let under = course.surface(x: ball.x, z: ball.z)
+                    let sep = (ball.y - under.height) * under.normal.y
+                    // A sharp convex edge inside one substep (coping, cliff lip):
+                    // you're moving away from the new surface faster than gravity
+                    // can pull you back onto it.
+                    let away = speed * d0.dot(next.normal)
+                    let gn = Self.gravityAccel * Self.airGravityScale * ca * max(next.normal.y, 0.1)
+                    let edge = away > 0.3 + gn * h
+                    if (sep > Self.takeoffSeparation || edge) && (speed > 6 || relSteepness(sp, z: p0.z) > rad(40)) {
+                        let lift = Vec3(ball.x, max(ball.y, under.height + 0.01), ball.z)
+                        takeOffTerrain(at: lift, velocity: Vec3(vel.x, vel.y - gy * h, vel.z - gz * h), face: sp,
+                                       input: input)
+                        return
+                    }
+                }
+                // Riding into a face that's too abrupt (no transition to speak of): slam.
+                let d1 = surfaceDir(heading, next)
+                let cosA = clamp(d0.dot(d1), -1, 1)
+                let into = speed * max(0, -d0.dot(next.normal))
+                if into > Self.slamImpactSpeed && cosA < cos(rad(25)) {
+                    position = p0
+                    bail("Hit the wall", severity: 0.9)
+                    return
+                }
+                if cosA < cos(rad(10)) { speed *= max(0, cosA) }
+                position.y = next.height
+                let dw = (position.y - p0.y) * ca + (position.z - p0.z) * sa
+                var v2 = speed * speed - 2 * Self.gravityAccel * dw
+                if dw < 0 {
+                    // The arcade pull: only on the run's own downhill, never more
+                    // than 30% on top of real gravity.
+                    let extra = (Self.groundGravityScale - 1) * Self.gravityAccel * sa * max(0, -(position.z - p0.z))
+                    v2 += 2 * min(extra, (Self.groundGravityScale - 1) * Self.gravityAccel * -dw)
+                }
+                speed = sqrt(max(0, v2))
+                sp = next
+            }
+            groundVy = speed * surfaceDir(heading, sp).y
+            if speed > Self.maxSpeed { speed = max(Self.maxSpeed, speed - 3 * dt) }
+            let riseNow = surfaceDir(heading, sp).dot(Vec3(0, ca, sa))
+            let steepNow = relSteepness(sp, z: position.z)
+            if downhill > 0.5 && speed < 9 && skid < 0.3 && riseNow < -0.05 && steepNow < Self.wallStart {
+                speed = min(9, speed + 6 * dt)
+            }
+            // Stalled on a wall: slide back down its fall line.
+            if steepNow > rad(30) && speed < 0.8 {
+                heading = fallLineHeading(sp)
+                speed = 0.8
+            }
+            // Stuck in the bottom of a closed bowl / ditch: put you back on the hill.
+            if sp.shape != nil && speed < 1.2 && skid < 0.3 {
+                stuckTimer += dt
+                if stuckTimer > 3.5 {
+                    stuckTimer = 0
+                    bail("Stuck", severity: 0.3)
+                    return
+                }
+            } else {
+                stuckTimer = 0
+            }
         }
-        position.y = ground
+        surfaceSteepness = relSteepness(sp, z: position.z)
         updateSurfaceUp(realDt)
-        trackTerrainFeature()
+        trackFeature()
 
         // Pop anticipation: last ~0.5 s before a lip.
         var anticipation = 0.0
@@ -754,19 +973,28 @@ final class GameSim {
 
         // Rails and boxes at ground level.
         var touching: Int?
-        for (i, r) in course.rails.enumerated() where position.z <= r.zStart && position.z >= r.zEnd {
-            let lateral = abs(position.x - r.x)
-            if r.isBox {
+        for i in course.rails(nearX: position.x, z: position.z, radius: 1.5) {
+            let r = course.rails[i]
+            let c = r.closestPlan(x: position.x, z: position.z)
+            guard c.before <= 0, c.after <= 0 else { continue }
+            // A rail well above the snow (gap rail over a ditch) passes overhead.
+            let clearance = r.point(at: c.s).y - position.y
+            guard clearance < 1.8, clearance > -0.4 else { continue }
+            let lateral = abs(c.lateral)
+            if r.isBox || r.style == .poleJam {
                 if lateral < r.width / 2 + 0.3 {
-                    if r.zStart - position.z < 4 {
+                    if c.s < (r.isBox ? 8 : 3) {
                         yawAtTakeoff = groundYawRef
                         snapToRail(i, yaw: 0, late: false)
-                    } else {
+                        return
+                    } else if r.isBox {
                         bail("Hit the box", severity: 1)
+                        return
                     }
-                    return
                 }
-            } else if lateral < 0.4 {
+                if r.isBox { continue }
+            }
+            if lateral < 0.4 {
                 touching = i
                 if let rc = railContact, rc.index == i {
                     if clock - rc.time > Self.railLatePopGrace {
@@ -804,15 +1032,20 @@ final class GameSim {
         if regripTimer <= 0 { hint = popAnticipation > 0.35 && lipPopBuffer == nil ? "POP!" : nil }
     }
 
-    /// Smoothly tilts the rider's "up" to the surface under the board.
+    /// Smoothly tilts the rider's "up" to the surface under the board, and keeps
+    /// `boardForward` current.
     private func updateSurfaceUp(_ realDt: Double) {
         let n: Vec3
         switch state {
         case .riding:
             n = course.surfaceNormal(x: position.x, z: position.z, eps: 0.35)
+            let sp = course.surface(x: position.x, z: position.z)
+            boardForward = surfaceDir(heading, sp)
         case .grind:
             let r = course.rails[grind.railIndex]
-            n = Vec3(0, 1, -r.drop(atZ: position.z)).normalized
+            let t = r.tangent(at: grind.s) * grind.dirSign
+            n = (Vec3.unitY - t * t.y).normalized
+            boardForward = t
         default:
             n = .unitY
         }
@@ -823,15 +1056,20 @@ final class GameSim {
         surfacePitch = -atan2(surfaceUp.dot(fwd), max(surfaceUp.y, 1e-3))
     }
 
-    /// Remembers the terrain feature (rollers, berm) you're riding through, for respawns.
-    private func trackTerrainFeature() {
-        for f in features where f.kind == .terrain && position.z <= f.zStart && position.z >= f.zEnd {
-            let m = course.mounds[f.index]
-            if position.x >= m.minX && position.x <= m.maxX && m.height(x: position.x, z: position.z) > 0.05 {
-                lastFeature = f
-                return
-            }
+    /// Tracks the feature under you: `currentFeature` (+ a `featureEntered` event
+    /// when it changes) and, for terrain (rollers, berms, pipes, bowls...), the
+    /// feature to respawn before.
+    private func trackFeature() {
+        let f = course.feature(atX: position.x, z: position.z)
+        setCurrentFeature(f)
+        if let f = f, f.kind == .terrain { lastFeature = f }
+    }
+
+    private func setCurrentFeature(_ f: FeatureLine?) {
+        if let f = f, f.id != currentFeature?.id || f.index != currentFeature?.index || f.source != currentFeature?.source {
+            emit(.featureEntered(id: f.id, name: f.name))
         }
+        currentFeature = f
     }
 
     private func takeOffNatural(y: Double, vy: Double, input: SimInput) {
@@ -847,6 +1085,104 @@ final class GameSim {
         yawAtTakeoff = input.yawSinceLift
         takeoffByLift = false
         pose.slideYaw = 0
+    }
+
+    /// Leaving an analytic surface (pipe / quarterpipe coping, spine ridge, ball,
+    /// cliff edge, roller crest on a pitched section...). `face` = the surface
+    /// you were riding just before.
+    private func takeOffTerrain(at p: Vec3, velocity v: Vec3, face: SurfacePoint, input: SimInput) {
+        position = p
+        velocity = v
+        // The shape you left (on a cliff's flat top the profile hasn't started
+        // yet, so look where you're flying off to).
+        let shapeIdx = face.shape ?? course.surface(x: p.x, z: p.z).shape ?? course.shapes(atX: p.x, z: p.z).first
+        let shape = shapeIdx.map { course.shapes[$0] }
+        state = .air
+        airKind = .ollie
+        trickPhase = .none
+        resetAirTracking()
+        naturalAir = true
+        terrainTakeoffVy = max(0, v.y)
+        terrainCoyoteUntil = clock + Self.terrainCoyote
+        yawAtTakeoff = input.yawSinceLift
+        takeoffByLift = false
+        pose.slideYaw = 0
+        // Vert assist: off a (near-)vertical pipe / quarterpipe / bowl wall, square
+        // the air up so it comes back down into the transition, not onto the deck.
+        let faceSteep = relSteepness(face, z: p.z)
+        var vertTakeoff = false
+        if let s = shape, s.kind.vertAssist, faceSteep > Self.vertAssistSteepness {
+            let nh = Vec3(face.normal.x, 0, face.normal.z)
+            let l = nh.length
+            if l > 1e-3 {
+                let u = nh * (1 / l)
+                let c = velocity.x * u.x + velocity.z * u.z
+                velocity.x += (Self.vertAssistInward - c) * u.x
+                velocity.z += (Self.vertAssistInward - c) * u.z
+            }
+            airNoSteer = true
+            vertTakeoff = true
+        }
+        // Spine transfer assist: off the ridge, trim the drift across it so the
+        // air comes down on the far transition instead of the flat beyond it.
+        if let s = shape, case .spine(let g) = s.geometry, faceSteep > rad(35) {
+            let nh = Vec3(face.normal.x, 0, face.normal.z)
+            let l = nh.length
+            if l > 1e-3 {
+                let u = nh * (-1 / l)       // across the ridge, toward the far side
+                let c = velocity.x * u.x + velocity.z * u.z
+                let gy = Self.gravityAccel * Self.airGravityScale * cos(course.slopeAngle)
+                let T = max(0.3, 2 * max(velocity.y, 0) / gy)
+                let gu = Self.gravityAccel * Self.airGravityScale * sin(course.slopeAngle) * -u.z
+                let want = clamp((g.wall.run * 0.6 - 0.5 * gu * T * T) / T, -3, max(c, 0.5))
+                velocity.x += (want - c) * u.x
+                velocity.z += (want - c) * u.z
+                airNoSteer = true
+            }
+        }
+        var popped = false
+        if lipPopOnTerrain, let b = lipPopBuffer, clock - b.time <= Self.lipPopEarly {
+            velocity.y += lipPop(strength: b.strength, timing: clock - b.time)
+            popped = true
+            naturalAir = false
+            takeoffByLift = true
+        }
+        lipPopBuffer = nil
+        lipPopOnTerrain = false
+        if vertTakeoff { capVertAir() }
+        let f = shapeIdx.flatMap { course.featureLine(shape: $0) }
+        if isBigLaunch(shape: shape, steepness: faceSteep, natural: !popped) {
+            promoteToBigAir(feature: f, popped: popped)
+        }
+    }
+
+    /// The big-air rule: launches that open the slow-mo toss window like a kicker.
+    ///  * off a transition (surface steeper than 20°) of a "big air" shape (pipe,
+    ///    quarterpipe, spine, ball, bowl, bank, wallride, cliff...) with a
+    ///    predicted airtime of at least `bigAirTime` (0.85 s), or
+    ///  * off a drop (cliff, pillow line) with at least `bigAirTime`, or
+    ///  * any natural (un-popped) takeoff with at least `dropAirTime` (1.2 s) of
+    ///    air (cliff drops, big rollovers).
+    /// Moguls, gullies and berms never count; ollies on plain snow never count.
+    private func isBigLaunch(shape: TerrainShape?, steepness: Double, natural: Bool) -> Bool {
+        if let s = shape, !s.kind.bigAir { return false }
+        let t = predictAirTime()
+        if shape != nil && steepness > Self.bigAirMinSteepness && t >= Self.bigAirTime { return true }
+        if let s = shape, s.kind.isDrop, t >= Self.bigAirTime { return true }
+        return natural && t >= Self.dropAirTime
+    }
+
+    private func promoteToBigAir(feature: FeatureLine?, popped: Bool) {
+        airKind = .kicker
+        trickPhase = .window(remaining: Self.kickerWindow)
+        naturalAir = false
+        terrainCoyoteUntil = -10
+        launchClock = clock
+        if let f = feature { lastFeature = f }
+        emit(.kickerLaunch(speed: velocity.length))
+        emit(.slowMoStart)
+        if !popped && !lipPopped { lipCoyoteUntil = clock + Self.lipCoyote }
+        earlyToss = false
     }
 
     /// Soft walls: the last few metres before the edge of the run gently steer
@@ -943,6 +1279,7 @@ final class GameSim {
         terrainCoyoteUntil = -10
         terrainTakeoffVy = 0
         airHeadingBias = 0
+        airNoSteer = false
     }
 
     private func ollieVy(_ strength: Double) -> Double {
@@ -950,9 +1287,20 @@ final class GameSim {
     }
 
     private func ollie(strength: Double, input: SimInput) {
-        // Popping off the up-slope of a roller adds the ground's own upward speed.
-        let vy = ollieVy(strength) + max(0, groundVy) * Self.rollerPopGain
-        velocity = Vec3(sin(heading) * speed, vy, -cos(heading) * speed)
+        let sp = course.surface(x: position.x, z: position.z)
+        let onKicker = course.kickerIndex(atX: position.x, z: position.z) != nil
+        if ridesLegacy(sp, onKicker: onKicker) {
+            // Popping off the up-slope of a roller adds the ground's own upward speed.
+            let vy = ollieVy(strength) + max(0, groundVy) * Self.rollerPopGain
+            velocity = Vec3(sin(heading) * speed, vy, -cos(heading) * speed)
+        } else {
+            // Pop off the surface: along its normal on gentle terrain, half way to
+            // straight up on walls (so a wall pop goes up, not sideways).
+            let d = surfaceDir(heading, sp)
+            let steepRel = relSteepness(sp, z: position.z)
+            let popDir = steepRel < rad(30) ? sp.normal : (sp.normal + Vec3.unitY).normalized
+            velocity = d * speed + popDir * ollieVy(strength)
+        }
         state = .air
         airKind = .ollie
         trickPhase = .none
@@ -962,6 +1310,16 @@ final class GameSim {
         pose.crouch = 0.4
         pose.slideYaw = 0
         emit(.ollie(strength: clamp(strength, 0, 1)))
+        lipPopBuffer = nil
+        lipPopOnTerrain = false
+        // Popping off a transition (spine, ball, bank, wall) can be a big air.
+        let steepHere = relSteepness(sp, z: position.z)
+        if let si = sp.shape, steepHere > Self.bigAirMinSteepness {
+            lipPopped = true
+            if isBigLaunch(shape: course.shapes[si], steepness: steepHere, natural: false) {
+                promoteToBigAir(feature: course.featureLine(shape: si), popped: true)
+            }
+        }
         // The same flick can start a spin-in-hand straight away.
         if input.events.contains(.tossStart) { beginToss() }
     }
@@ -984,8 +1342,11 @@ final class GameSim {
         // Only the part of your speed going up the ramp gets launched.
         let along = max(0.3, cos(heading - k.yaw))
         var vy = speed * along * k.rampSlope * 1.2
-        position.y = k.lipHeight
-        lastFeature = features.first { ($0.kind == .kicker || $0.kind == .hip) && $0.index == index }
+        // On a pitched section the whole ramp tilts with the base surface.
+        vy -= speed * cos(heading) * course.baseSlope(atZ: k.zLip)
+        position.y = course.baseHeight(atZ: k.zLip) + k.lipHeight
+        lastFeature = course.featureLine(kicker: index)
+        setCurrentFeature(lastFeature)
         state = .air
         airKind = .kicker
         resetAirTracking()
@@ -1101,7 +1462,7 @@ final class GameSim {
         pose.bodyLean = approach(pose.bodyLean, steer * 10 + wobble, rate: 6, dt: realDt)
 
         // Air control: a little steering on straight airs (lines up landings and rails).
-        let canSteer = trickPhase == .none || trickPhase == .straight
+        let canSteer = (trickPhase == .none || trickPhase == .straight) && !airNoSteer
         if canSteer && !input.inFreefall {
             readSteering(input, realDt)
             let h = atan2(velocity.x, -velocity.z)
@@ -1114,16 +1475,33 @@ final class GameSim {
             velocity.x = vx * c - vz * s
             velocity.z = vx * s + vz * c
         }
-        heading = clamp(atan2(velocity.x, -velocity.z), -Self.headingLimit, Self.headingLimit)
+        if airNoSteer {
+            // Pipe / quarterpipe air: mostly vertical, keep the board's heading
+            // stable (it re-reads the surface on landing).
+            if hypot(velocity.x, velocity.z) > 0.8 { heading = atan2(velocity.x, -velocity.z) }
+        } else {
+            heading = clamp(atan2(velocity.x, -velocity.z), -Self.headingLimit, Self.headingLimit)
+        }
+        boardForward = velocity.length > 1 ? velocity.normalized : Vec3(sin(heading), 0, -cos(heading))
 
         // Rail magnetism in the air: if you're close to a rail line, drift onto it.
         if airKind == .ollie || trickPhase == .straight {
-            for r in course.rails where position.z > r.zEnd + 1 && position.z < r.zStart + 14 {
-                let dx = r.x - position.x
-                let reach = r.isBox ? r.width / 2 + 2.2 : 2.4
+            for i in course.rails(nearX: position.x, z: position.z, radius: 26) {
+                let r = course.rails[i]
+                let c = r.closestPlan(x: position.x, z: position.z)
+                guard c.before < 22, c.after < -1 else { continue }
+                let dx = -c.lateral
+                let reach = r.isBox ? r.width / 2 + 3.5 : 4.0
                 guard abs(dx) < reach else { continue }
-                if abs(steer) > 0.5 && (steer > 0) != (dx > 0) { continue }
-                velocity.x = approach(velocity.x, clamp(dx * 4, -5, 5), rate: 5, dt: dt)
+                if abs(steer) > 0.6 && (steer > 0) != (dx > 0) { continue }
+                // Nudge the velocity across the rail (its plan "right") toward it.
+                let t = r.tangent(at: c.s)
+                let tl = max(hypot(t.x, t.z), 1e-6)
+                let rx = -t.z / tl, rz = t.x / tl
+                let vr = velocity.x * rx + velocity.z * rz
+                let nv = approach(vr, clamp(dx * 4, -6, 6), rate: 7, dt: dt)
+                velocity.x += (nv - vr) * rx
+                velocity.z += (nv - vr) * rz
                 break
             }
         }
@@ -1154,13 +1532,19 @@ final class GameSim {
 
         // Land on a rail / box?
         if airKind == .ollie || trickPhase == .straight {
-            for (i, r) in course.rails.enumerated() {
-                let tol = r.isBox ? r.width / 2 + 0.9 : 1.2
-                let rh = r.height(atZ: position.z)
-                if abs(position.x - r.x) < tol,
-                   position.z <= r.zStart + 0.5, position.z > r.zEnd + 1,
-                   position.y >= rh - 0.3, position.y <= rh + 1.5,
-                   velocity.y <= 0.3 {
+            for i in course.rails(nearX: position.x, z: position.z, radius: 3) {
+                let r = course.rails[i]
+                let tol = r.isBox ? r.width / 2 + 1.4 : 2.0
+                let c = r.closestPlan(x: position.x, z: position.z)
+                let t = r.tangent(at: c.s)
+                let forward = velocity.x * t.x + velocity.z * t.z >= 0
+                // Metres before the end you lock on at / left to slide.
+                let before = forward ? c.before : c.after
+                let left = forward ? r.length - c.s : c.s
+                let rh = r.point(at: c.s).y
+                if abs(c.lateral) < tol, before <= 1.5, left > 1,
+                   position.y >= rh - 0.6, position.y <= rh + 1.5,
+                   velocity.y <= 1.0 {
                     endGrab()
                     bestGrab = nil
                     snapToRail(i, yaw: input.yawSinceLift - yawAtTakeoff, late: false)
@@ -1262,6 +1646,38 @@ final class GameSim {
         grabTime = 0
     }
 
+    /// Height (m) a vertical speed `vy` carries you above where you are, with the
+    /// air gravity profile (hang near the apex).
+    static func apexHeight(vy: Double, slopeAngle: Double) -> Double {
+        guard vy > 0 else { return 0 }
+        let g = gravityAccel * airGravityScale * cos(slopeAngle)
+        let n = 64
+        let dv = vy / Double(n)
+        var h = 0.0
+        for i in 0..<n {
+            let v = (Double(i) + 0.5) * dv
+            h += v * dv / (g * airGravityProfile(v))
+        }
+        return h
+    }
+
+    /// Vert air cap: softly compresses the height of an air off a pipe /
+    /// quarterpipe / bowl coping toward `vertAirMax` (see the constants).
+    private func capVertAir() {
+        let vy = velocity.y
+        let h = Self.apexHeight(vy: vy, slopeAngle: course.slopeAngle)
+        let knee = Self.vertAirKnee, span = Self.vertAirMax - Self.vertAirKnee
+        guard h > knee else { return }
+        let want = knee + span * (1 - exp(-(h - knee) / span))
+        // Invert apexHeight by bisection.
+        var lo = 0.0, hi = vy
+        for _ in 0..<30 {
+            let mid = (lo + hi) / 2
+            if Self.apexHeight(vy: mid, slopeAngle: course.slopeAngle) < want { lo = mid } else { hi = mid }
+        }
+        velocity.y = (lo + hi) / 2
+    }
+
     /// Seconds (sim) until we touch down, following the same gravity profile.
     private func predictAirTime() -> Double {
         let g = Self.gravityAccel * Self.airGravityScale
@@ -1326,12 +1742,20 @@ final class GameSim {
         let tangential = velocity - n * into
         let tHoriz = sqrt(tangential.x * tangential.x + tangential.z * tangential.z)
         let horizontal = sqrt(velocity.x * velocity.x + velocity.z * velocity.z)
+        let sp = course.surface(x: position.x, z: position.z)
+        let legacy = ridesLegacy(sp, onKicker: course.kickerIndex(atX: position.x, z: position.z) != nil)
+        // On a wall the board can point anywhere along it; on the snow keep the
+        // usual heading range.
+        let gentle = legacy || relSteepness(sp, z: position.z) < Self.wallStart
+        let lim = gentle ? Self.headingLimit : Double.pi
         if tHoriz > 1e-6 {
-            heading = clamp(atan2(tangential.x, -tangential.z), -Self.headingLimit, Self.headingLimit)
+            heading = clamp(atan2(tangential.x, -tangential.z), -lim, lim)
         } else {
             heading = clamp(atan2(velocity.x, -velocity.z), -Self.headingLimit, Self.headingLimit)
         }
-        speed = min(max(horizontal, tangential.length) * 0.97, Self.maxSpeed + 1)
+        // Legacy model: speed is horizontal; surface model: along the surface.
+        speed = min((legacy ? max(horizontal, tangential.length) : tangential.length) * 0.97, Self.maxSpeed + 1)
+        airNoSteer = false
         // Ground's vertical speed under you from here on (for roller / knuckle air).
         let fwd = Vec3(sin(heading), 0, -cos(heading))
         let ahead = course.groundHeight(x: position.x + fwd.x * 0.25, z: position.z + fwd.z * 0.25)
@@ -1477,17 +1901,25 @@ final class GameSim {
     private func snapToRail(_ index: Int, yaw: Double, late: Bool) {
         let r = course.rails[index]
         let wasAir = state == .air
+        // Where on the rail, and which way along it you're going.
+        let c = r.closestPlan(x: position.x, z: position.z)
+        let t = r.tangent(at: c.s)
+        let travel = wasAir ? Vec3(velocity.x, 0, velocity.z) : Vec3(sin(heading), 0, -cos(heading))
         state = .grind
         grind = GrindState()
         grind.railIndex = index
         grind.yawAtSnap = yaw
         grind.yawRef = yawAtTakeoff
         grind.phase = Double(index) * 1.37 + clock
+        grind.s = clamp(c.s, 0, r.length)
+        grind.dirSign = travel.x * t.x + travel.z * t.z >= 0 ? 1 : -1
+        grind.offset = clamp(c.lateral, -1.5, 1.5)
         let horizontal = sqrt(velocity.x * velocity.x + velocity.z * velocity.z)
         speed = max(5, wasAir ? horizontal : 0, speed)
         velocity = .zero
-        position.y = r.height(atZ: position.z)
-        lastFeature = features.first { ($0.kind == .rail || $0.kind == .box) && $0.index == index }
+        placeOnRail(r)
+        lastFeature = course.featureLine(rail: index)
+        setCurrentFeature(lastFeature)
         trickPhase = .none
         trickProgress = 0
         pose.grab = nil
@@ -1504,6 +1936,14 @@ final class GameSim {
         lastRailWarn = -10
         lastRailWarnBucket = -1
         emit(.railLock(grind.kind ?? .fiftyFifty, onBox: r.isBox))
+    }
+
+    /// Puts the rider on the rail at `grind.s` (+ the decaying plan offset).
+    private func placeOnRail(_ r: Rail) {
+        let p = r.point(at: grind.s)
+        let t = r.tangent(at: grind.s)
+        let tl = max(hypot(t.x, t.z), 1e-6)
+        position = Vec3(p.x - t.z / tl * grind.offset, p.y, p.z + t.x / tl * grind.offset)
     }
 
     private func applySlide(_ s: (kind: SlideKind, sketchy: Bool, spinOn: Int, switches: Bool)) {
@@ -1530,17 +1970,23 @@ final class GameSim {
             }
         }
 
-        position.x = approach(position.x, r.x, rate: 18, dt: dt)
-        heading = approach(heading, 0, rate: 12, dt: dt)
-        let gs = Self.gravityAccel * sin(course.slopeAngle)
-        // Down rails / kinks pull you along a bit harder.
-        let pull = Self.gravityAccel * cos(course.slopeAngle) * r.drop(atZ: position.z) * 0.8
-        speed = max(5, speed + (gs + pull - (r.isBox ? 0.6 : 0.4)) * dt)
+        // Slide along the rail's 3D polyline: curves, kinks, rainbows, either way.
+        let t = r.tangent(at: grind.s) * grind.dirSign
+        let railHeading = atan2(t.x, -t.z)
+        heading = approach(heading, heading + remainder(railHeading - heading, 2 * .pi), rate: 12, dt: dt)
+        let gs = Self.gravityAccel * sin(course.slopeAngle) * -t.z
+        // Down rails / kinks pull you along a bit harder; climbing (rainbow, pole
+        // jam) slows you.
+        let pull = Self.gravityAccel * cos(course.slopeAngle) * -t.y * 0.8
+        let climbing = t.y > 0.02
+        speed = max(climbing ? 0 : 5, speed + (gs + pull - (r.isBox ? 0.6 : 0.4)) * dt)
         // Grind speed tops out at 24 m/s (feel unchanged); bleed down to it smoothly.
         if speed > 24 { speed = approach(speed, 24, rate: 5, dt: dt) }
-        position.z -= speed * dt
-        // The slide follows the rail's profile (down sections, kinks).
-        position.y = r.height(atZ: position.z)
+        grind.s += grind.dirSign * speed * dt
+        grind.offset = approach(grind.offset, 0, rate: 18, dt: dt)
+        let atEnd = grind.s >= r.length || grind.s <= 0
+        grind.s = clamp(grind.s, 0, r.length)
+        placeOnRail(r)
         updateSurfaceUp(realDt)
         grind.time += dt
         edge = approach(edge, 0, rate: 10, dt: realDt)
@@ -1561,13 +2007,14 @@ final class GameSim {
                 var measured = f.roll(input.gravity)
                 if settings.invertSteer { measured = -measured }
                 let lean = measured + grind.drift
-                let instability = r.isBox ? 1.1 : 1.6
+                let instability = r.isBox ? 0.8 : 1.15
                 var wobble: Double
                 switch kind {
                 case .fiftyFifty: wobble = 7
                 case .boardslide: wobble = 10
                 case .lipslide: wobble = 12
                 }
+                wobble *= 0.75
                 if r.isBox { wobble *= 0.6 }
                 if grind.sketchy { wobble *= 1.4 }
                 let t = grind.time + grind.phase
@@ -1575,12 +2022,12 @@ final class GameSim {
                 grind.drift += (instability * lean + push) * dt
                 balance = lean
                 pose.bodyLean = clamp(lean * 1.4, -40, 40)
-                if abs(lean) > 25 {
+                if abs(lean) > Self.railStackLimit {
                     bail("Lost it on the rail", severity: 0.7)
                     return
                 }
                 // Balance warnings, rate-limited, re-fired sooner when it gets worse.
-                let danger = abs(lean) / 25
+                let danger = abs(lean) / Self.railStackLimit
                 if danger > 0.55 {
                     let sev = clamp((danger - 0.55) / 0.45, 0, 1)
                     let bucket = Int(sev * 4)
@@ -1597,7 +2044,9 @@ final class GameSim {
         }
 
         let popped = input.events.contains(.lift) && grind.time > 0.25
-        if position.z <= r.zEnd || popped {
+        // Ran out of speed climbing a rainbow / pole jam: you drop off.
+        let stalled = climbing && speed < 1.5
+        if atEnd || popped || stalled {
             exitRail(r, popped: popped, input: input)
         }
     }
@@ -1612,10 +2061,10 @@ final class GameSim {
         award(name, points, quality: grind.sketchy ? .sketchy : .clean, category: .grind)
         emit(.railExit(popped: popped))
         balance = 0
-        var vy = popped ? lerp(Self.railPopMinVy, Self.railPopMaxVy, clamp(input.liftStrength, 0, 1)) : 1.4
-        // Leaving a down rail you carry its downward slope.
-        vy -= speed * r.drop(atZ: min(position.z, r.zStart))
-        velocity = Vec3(0, vy, -speed)
+        let vy = popped ? lerp(Self.railPopMinVy, Self.railPopMaxVy, clamp(input.liftStrength, 0, 1)) : 1.4
+        // You leave along the rail's direction (a down rail's slope included).
+        let t = r.tangent(at: grind.s) * grind.dirSign
+        velocity = t * speed + Vec3(0, vy, 0)
         state = .air
         airKind = .ollie
         trickPhase = .none
@@ -1767,7 +2216,7 @@ final class GameSim {
         f.onGround = state == .riding
         f.airborne = state == .air
         f.grinding = state == .grind
-        f.balance01 = clamp(balance / 25, -1, 1)
+        f.balance01 = clamp(balance / GameSim.railStackLimit, -1, 1)
         if case .window = trickPhase, state == .air { f.slowMo = true }
         if case .tossing = trickPhase, state == .air { f.tossing = true }
         f.timeScale = timeScale
@@ -1785,7 +2234,7 @@ final class GameSim {
         f.trickProgress = trickProgress
         f.spinRate = spinRate
         f.grabbing = grabActive != nil && state == .air
-        f.railDanger = state == .grind ? clamp(abs(balance) / 25, 0, 1) : 0
+        f.railDanger = state == .grind ? clamp(abs(balance) / GameSim.railStackLimit, 0, 1) : 0
         f.comboHeat = combo > 1 ? clamp(comboTimer / Self.comboWindow, 0, 1) : 0
         return f
     }

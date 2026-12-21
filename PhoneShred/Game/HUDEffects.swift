@@ -273,13 +273,13 @@ struct TrickCounter: View {
 // MARK: - Rails
 
 struct BalanceMeter: View {
-    let balance: Double      // degrees, ±25 = stack it
+    let balance: Double      // degrees, ±railStackLimit = stack it
     let time: Double
 
     var body: some View {
         let w: CGFloat = 240
         let h: CGFloat = 16
-        let b = clamp(balance / 25, -1, 1)
+        let b = clamp(balance / GameSim.railStackLimit, -1, 1)
         let danger = max(0, (abs(b) - 0.5) / 0.5)        // 0...1 over the outer half
         let x = CGFloat(b) * (w / 2)
         let shakeX = CGFloat(sin(time * 61) * 6 * danger)

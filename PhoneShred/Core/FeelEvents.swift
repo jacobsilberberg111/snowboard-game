@@ -40,6 +40,9 @@ enum FeelEvent: Equatable {
     case edgeChange(intensity: Double)       // 0...1, snappy edge-to-edge carve transition
     case namedCombo(name: String, bonus: Int)
     case speedBoost(amount: Double)          // m/s added (clean/perfect landing, clean rail exit)
+
+    // Added in the terrain pass (consumers: use `default:`)
+    case featureEntered(id: String, name: String)  // rode onto / launched off / locked onto a feature (popups, audio cues)
 }
 
 /// Continuous state that feedback systems sample every frame (rumble, wind,
