@@ -20,6 +20,10 @@ jobs:
             -configuration Release -sdk iphoneos \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee build.log | grep -E "error:|warning: unre|BUILD" || true
+          grep -E "^/.*/(Park[^/]*|GameWorld)\.swift:[0-9]+:[0-9]+: warning:" build.log | sort -u | head -40 | while IFS= read -r line; do
+            f=$(echo "$line" | cut -d: -f1 | sed "s|$PWD/||"); l=$(echo "$line" | cut -d: -f2)
+            echo "::warning file=$f,line=$l::$(echo "$line" | cut -d: -f5- )"
+          done
           if ! grep -q "BUILD SUCCEEDED" build.log; then
             grep -E "^/.*error:" build.log | sort -u | head -40 | while IFS= read -r line; do
               f=$(echo "$line" | cut -d: -f1 | sed "s|$PWD/||"); l=$(echo "$line" | cut -d: -f2)
