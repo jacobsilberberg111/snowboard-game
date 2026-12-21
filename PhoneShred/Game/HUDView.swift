@@ -267,6 +267,15 @@ enum HUDText {
         if !current.isEmpty { lines.append(current) }
         return lines.joined(separator: "\n")
     }
+
+    /// Character count of the longest line.
+    static func longestLine(_ s: String) -> Int {
+        var best = 0
+        for line in s.split(separator: "\n", omittingEmptySubsequences: false) {
+            best = max(best, line.count)
+        }
+        return best
+    }
 }
 
 struct PopupView: View {
@@ -285,7 +294,7 @@ struct PopupView: View {
         let age = popup.age
         let fade = age < 1.3 ? 1.0 : max(0, 1 - (age - 1.3) / 0.5)
         let title = HUDText.wrap(popup.title, maxChars: 18)
-        let longest = title.split(separator: "\n").map { $0.count }.max() ?? 0
+        let longest = HUDText.longestLine(title)
         let titlePixel: CGFloat = longest <= 12 ? 4 : 3
 
         VStack(spacing: 6) {

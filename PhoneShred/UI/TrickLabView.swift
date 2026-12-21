@@ -56,6 +56,12 @@ final class TrickLabModel: ObservableObject {
     /// How long the board freezes on the caught rotation so you can see what the game saw.
     static let holdTime = 1.4
 
+    deinit {
+        // Safety net if the view went away without onDisappear: the run loop would
+        // otherwise keep the display link (and its proxy) firing forever.
+        link?.invalidate()
+    }
+
     func start() {
         MotionInput.shared.start()
         UIApplication.shared.isIdleTimerDisabled = true
@@ -384,7 +390,7 @@ struct TrickLabView: View {
     // MARK: Result
 
     private func fitPixel(_ text: String, maxWidth: CGFloat, maxPixel: CGFloat) -> CGFloat {
-        let n = text.split(separator: "\n").map { $0.count }.max() ?? 1
+        let n = max(1, HUDText.longestLine(text))
         let w = CGFloat(n * 6 + 1)
         return max(1.2, min(maxPixel, (maxWidth / w * 2).rounded(.down) / 2))
     }

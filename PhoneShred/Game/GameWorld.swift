@@ -321,15 +321,24 @@ final class GameWorld {
 
         // Low, close chase cam; it pulls back a little as you go faster.
         let speed = Float(sim.speed)
-        let back = 3.9 + min(speed, 28) * 0.04
-        var targetPos = riderWorld - camDir * back + up * 1.55
-        var targetLook = riderWorld + camDir * 4 + up * 0.5
+        // (Vector maths kept to one operator per term: long SIMD expressions with
+        // literals are very slow for the type checker.)
+        let back: Float = 3.9 + min(speed, 28) * 0.04
+        var targetPos: SIMD3<Float> = riderWorld - camDir * back
+        targetPos += up * Float(1.55)
+        var targetLook: SIMD3<Float> = riderWorld + camDir * Float(4)
+        targetLook += up * Float(0.5)
 
         if sim.timeScale < 0.6 {
             // Slow-mo trick moment: swing out to a three-quarter side angle.
             let side = simd_normalize(simd_cross(camDir, up))
-            targetPos = riderWorld - camDir * 2.2 + side * 3.5 + up * 1.3
-            targetLook = riderWorld + camDir * 0.8 + up * 0.3
+            var swingPos: SIMD3<Float> = riderWorld - camDir * Float(2.2)
+            swingPos += side * Float(3.5)
+            swingPos += up * Float(1.3)
+            targetPos = swingPos
+            var swingLook: SIMD3<Float> = riderWorld + camDir * Float(0.8)
+            swingLook += up * Float(0.3)
+            targetLook = swingLook
         }
 
         if !hasCameraState || simd_distance(camPos, targetPos) > 30 {
