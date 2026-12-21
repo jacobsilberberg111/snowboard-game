@@ -8,7 +8,7 @@ see is what you ride.
 
 Reference parks live in PhoneShred/Core/Parks.swift:
 
-* `ParkSpec.starfall` (PhoneShred/Core/Park_Starfall.swift): the shipping park, Starfall Basin (`Course.standard`).
+* `ParkSpec.starfallBasin` (PhoneShred/Core/Park_Starfall.swift): the shipping park, Starfall Basin (`Course.standard`).
 * `ParkSpec.auroraPeak`: the previous 1.35 km park (`Course.auroraPeak`).
 * `ParkSpec.testPark`: one of every primitive on varied pitch (`Course.testPark`).
   It is the physics test bed and the best example of how to lay a park out.
