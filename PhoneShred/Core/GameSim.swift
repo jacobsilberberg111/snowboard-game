@@ -243,7 +243,18 @@ final class GameSim {
     }
 
     // Private
-    private var steerFrame = TiltFrame(gravity: Vec3(0, -0.7, -0.7))
+    private var steerFrame = TiltFrame(gravity: Vec3(0, -0.7, -0.7)) {
+        didSet { rollBias = 0; pitchBias = 0 }
+    }
+    /// Slow auto-recenter: the neutral drifts toward how you naturally hold the
+    /// phone while riding straight, but never while you're carving on purpose.
+    private(set) var rollBias = 0.0
+    private(set) var pitchBias = 0.0
+    static let recenterTimeRoll = 4.0
+    static let recenterTimePitch = 7.0
+    static let recenterRollLimit = 6.0
+    static let recenterPitchLimit = 8.0
+    static let recenterRateLimit = 0.52   // rad/s
     private var clock = 0.0
     private var nextPopupID = 0
     private(set) var frameEvents: [FeelEvent] = []
@@ -553,14 +564,24 @@ final class GameSim {
         }
         if input.inFreefall { authority = 0 }
         // Tested on device: positive roll needs to steer left.
-        var roll = -steerFrame.roll(input.gravity)
+        let rawRoll = steerFrame.roll(input.gravity)
+        let rawPitch = steerFrame.pitch(input.gravity)
+        if state == .riding && authority >= 1 {
+            let rate = input.rotationRate.length
+            let calm = max(0, 1 - rate / Self.recenterRateLimit)
+            let wr = max(0, 1 - abs(rawRoll - rollBias) / Self.recenterRollLimit) * calm
+            let wp = max(0, 1 - abs(rawPitch - pitchBias) / Self.recenterPitchLimit) * calm
+            rollBias += (rawRoll - rollBias) * min(1, realDt / Self.recenterTimeRoll) * wr
+            pitchBias += (rawPitch - pitchBias) * min(1, realDt / Self.recenterTimePitch) * wp
+        }
+        var roll = -(rawRoll - rollBias)
         if settings.invertSteer { roll = -roll }
         let target = Self.steerCurve(roll: roll, sensitivity: settings.sensitivity) * authority
         steer = approach(steer, target, rate: Self.steerFilterRate, dt: realDt)
         steerInput = steer
 
         // Nose down (pitch negative) = tuck, nose up = brake.
-        let pitch = -steerFrame.pitch(input.gravity)
+        let pitch = -(rawPitch - pitchBias)
         let p = abs(pitch) < 4 ? 0 : (pitch - 4 * (pitch > 0 ? 1 : -1))
         let leanTarget = clamp(p / 16, -1, 1) * authority
         lean = approach(lean, leanTarget, rate: 12, dt: realDt)
