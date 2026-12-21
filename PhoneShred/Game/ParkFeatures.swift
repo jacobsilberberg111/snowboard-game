@@ -104,7 +104,7 @@ enum ParkFeatures {
             mesh.faceTri(f0, t0, SIMD3<Float>(x - bw2, 0, z0 + 0.01), outward: SIMD3<Float>(-1, 0, 0), color: ParkLook.shadeSnow)
             mesh.faceTri(f1, t1, SIMD3<Float>(x + bw2, 0, z0 + 0.01), outward: SIMD3<Float>(1, 0, 0), color: ParkLook.shadeSnow)
         } else {
-            let t: Float = 0.09
+            let t: Float = max(0.09, Float(r.width))
             for i in 0..<(knots.count - 1) {
                 let a = top(knots[i]) - SIMD3<Float>(0, t / 2, 0)
                 let b = top(knots[i + 1]) - SIMD3<Float>(0, t / 2, 0)

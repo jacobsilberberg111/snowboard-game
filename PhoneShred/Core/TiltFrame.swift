@@ -14,10 +14,21 @@ struct TiltFrame {
     init(gravity: Vec3) {
         let g = gravity.length > 0.1 ? gravity.normalized : Vec3(0, -0.7, -0.7).normalized
         g0 = g
-        var s = Vec3.unitZ.cross(g)
-        if s.length < 0.2 { s = Vec3.unitX }   // phone held flat: any horizontal axis works
+        // "Right" is the phone's right edge (device +x) made level, i.e. with the
+        // gravity component removed. This always points at the right edge,
+        // whatever pitch you hold the phone at. (The old z × g construction
+        // flipped sign when the nose dipped below level, which inverted
+        // steering for anyone holding the phone nose-down.)
+        var s = Vec3.unitX - g * Vec3.unitX.dot(g)
+        if s.length < 0.3 {
+            // Phone held on its side (right edge straight down/up): fall back.
+            s = Vec3.unitZ.cross(g)
+            if s.length < 0.2 { s = Vec3.unitX }
+        }
         side = s.normalized
-        up = side.cross(Vec3.unitZ)
+        var u = side.cross(Vec3.unitZ)
+        if u.length < 0.2 { u = Vec3(0, -1, 0) }
+        up = u.normalized
     }
 
     /// Side tilt in degrees. Positive = right edge dipped.

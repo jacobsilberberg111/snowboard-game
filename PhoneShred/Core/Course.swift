@@ -641,9 +641,15 @@ struct ParkBuilder {
                             entrySpeed: speed))
     }
 
+    static let railLengthScale = 1.4
+
     mutating func rail(_ name: String, line: ParkLine?, x: Double, knots: [(z: Double, h: Double)],
                        box: Bool = false, width: Double? = nil) {
-        rails.append(Rail(x: x, knots: knots.map { RailKnot(z: $0.z, h: $0.h) }, width: width ?? (box ? 0.8 : 0.08),
+        // Rails are stretched along their length from the first knot (easier to
+        // land on, longer to style out) and drawn chunky.
+        let z0 = knots.first?.z ?? 0
+        let stretched = knots.map { RailKnot(z: z0 + ($0.z - z0) * Self.railLengthScale, h: $0.h) }
+        rails.append(Rail(x: x, knots: stretched, width: width.map { $0 * 1.3 } ?? (box ? 1.1 : 0.18),
                           isBox: box, name: name, line: line, entrySpeed: 20))
     }
 }

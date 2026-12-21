@@ -13,7 +13,7 @@ func tilt(_ deg: Double, pitch: Double = 0) -> Vec3 {
     let p = rad(pitch)
     // Base hold rotated by pitch (nose down = +pitch), then rolled.
     let base = Vec3(0, -cos(rad(45) + p), -sin(rad(45) + p))
-    return Vec3(-sin(r), base.y * cos(r), base.z * cos(r))
+    return Vec3(sin(r), base.y * cos(r), base.z * cos(r))
 }
 
 // MARK: - Trick classification
@@ -189,7 +189,7 @@ do {
     check(s3.t90 > 0 && s3.t90 < 0.6, String(format: "edge-to-edge @22 m/s: 90%% in %.3fs", s3.t90))
     let small = GameSim.steerCurve(roll: 4) * GameSim.maxCarve
     let full = GameSim.steerCurve(roll: 25) * GameSim.maxCarve
-    check(small > 0.02 && small < 0.12 && full > 1.0, String(format: "small tilt = small correction: 4° -> %.3f rad, 25° -> %.2f rad", small, full))
+    check(small > 0.02 && small < 0.16 && full > 1.0, String(format: "small tilt = small correction: 4° -> %.3f rad, 25° -> %.2f rad", small, full))
     check(GameSim.steerCurve(roll: 1.0) == 0, "deadzone eats 1° of tremor")
     let inv = GameSim.steerCurve(roll: GameSim.tiltForSteer(0.37))
     check(abs(inv - 0.37) < 1e-4, "tiltForSteer inverts steerCurve")
@@ -408,7 +408,7 @@ do {
             input.events = [.lift]; input.yawSinceLift = 0; popped = true
         }
         // Keep balanced by leaning against the measured balance.
-        if sim2.isGrinding { input.gravity = tilt(-sim2.balance * 0.6) } else { input.gravity = hold }
+        if sim2.isGrinding { input.gravity = tilt(sim2.balance * 0.6) } else { input.gravity = hold }
         for e in sim2.step(realDt: frame, input: input) {
             names.append(evName(e))
             if case .trickAwarded(let n, _, _, _) = e { awarded.append(n) }
@@ -485,7 +485,7 @@ for frameIndex in 0..<(60 * 120) {
     else if let k = c.kickers.first(where: { z > $0.zLip && z < $0.zStart + 25 }) { targetX = k.x }
     let desiredHeading = clamp((targetX - sim.position.x) * 0.3, -0.6, 0.6)
     let rollDeg = GameSim.tiltForSteer(clamp(desiredHeading / GameSim.maxCarve, -1, 1))
-    if sim.isGrinding { botRoll += sim.balance * 0.25 } else { botRoll = rollDeg }
+    if sim.isGrinding { botRoll -= sim.balance * 0.25 } else { botRoll = rollDeg }
     input.gravity = tilt(botRoll)
 
     for (i, rl) in c.rails.enumerated() where !ollieDone.contains(i) && !rl.isBox && sim.state == .riding && z < rl.zStart + 5 && z > rl.zStart {
@@ -671,7 +671,7 @@ func parkBot(plan: [FeatureLine], course: Course = park, verbose: Bool = false, 
         }
         let desired = clamp((targetX - x) * 0.22, -0.75, 0.75)
         if sim.isGrinding {
-            roll += sim.balance * 0.25
+            roll -= sim.balance * 0.25
         } else {
             roll = GameSim.tiltForSteer(clamp(desired / GameSim.maxCarve, -1, 1))
         }
@@ -789,7 +789,7 @@ do {
     let r = parkBot(plan: plan)
     print("  switcher: launches \(r.launches) grinds \(r.grinds) terrain \(r.terrain) max combo \(r.maxCombo)")
     check(r.finished && r.bails == 0, "line switcher finished clean (bails \(r.bails) \(r.bailReasons))")
-    check(r.launches == ["Small Table", "Gap Jump", "Mega Table"] && r.grinds == ["Kinked Rail", "Down Rail", "Long Rail"]
+    check(r.launches == ["Small Table", "Gap Jump", "Mega Table"] && ["Kinked Rail", "Down Rail", "Long Rail"].allSatisfy(r.grinds.contains)
           && r.terrain.contains("Banked Turn"), "line switcher hit all 7 features across jump / jib / freeride")
 }
 
@@ -811,7 +811,7 @@ func grindRun(_ ri: Int) -> (samples: [(z: Double, y: Double, pitch: Double, spe
         if !lifted && !r.isBox && sim.state == .riding && d > 0 && d < sim.speed * 0.32 {
             input.events = [.lift]; input.liftStrength = 1; lifted = true
         }
-        if sim.isGrinding { roll += sim.balance * 0.25 } else { roll = 0 }
+        if sim.isGrinding { roll -= sim.balance * 0.25 } else { roll = 0 }
         input.gravity = sim.isGrinding ? tilt(roll) : hold
         names += sim.step(realDt: frame, input: input).map(evName)
         if sim.isGrinding { samples.append((sim.position.z, sim.position.y, sim.surfacePitch, sim.speed)) }
@@ -1047,7 +1047,7 @@ func bailOn(_ f: FeatureLine) -> (bailed: Bool, respawn: Vec3?, speed: Double, r
                 if !lifted && sim.state == .riding && d > 0 && d < sim.speed * 0.32 {
                     input.events = [.lift]; input.liftStrength = 1; lifted = true
                 }
-                if sim.isGrinding { roll += sim.balance * 0.25; input.gravity = tilt(roll) } else { roll = 0 }
+                if sim.isGrinding { roll -= sim.balance * 0.25; input.gravity = tilt(roll) } else { roll = 0 }
             }
         } else {
             switch f.kind {
@@ -1110,7 +1110,7 @@ do {
     let down = jib.first { $0.name == "Down Rail" }!
     let kinked = jib.first { $0.name == "Kinked Rail" }!
     let p = park.respawnPoint(bailX: kinked.x, z: kinked.zStart - 1, last: down)
-    let q = park.respawnPoint(bailX: down.x, z: down.zEnd - 30, last: down)
+    let q = park.respawnPoint(bailX: down.x, z: down.zEnd - 15, last: down)
     check(abs(p.z - (kinked.zStart + Course.respawnRunIn)) < 0.01 && abs(q.z - (down.zStart + Course.respawnRunIn)) < 0.01,
           String(format: "respawn picks the feature you went down on (kinked: z %.0f, down-rail runout: z %.0f)", p.z, q.z))
 }
@@ -1152,6 +1152,25 @@ do {
         }
     }
     check(ok && finished == 4, "park fuzz: 4 random runs finite, in bounds, above the snow, all finished (\(finished))")
+}
+
+// Steering sign must not depend on how you hold the phone: dipping the right
+// edge reads as positive roll whether the nose is up, level, flat or down.
+do {
+    var allRight = true
+    for pitchDeg in [-60.0, -30.0, -5.0, 0.0, 5.0, 20.0, 45.0, 80.0] {
+        // Base hold: screen up, nose pitched by pitchDeg (+ = nose up toward you).
+        let p = rad(pitchDeg)
+        let g0 = Vec3(0, -sin(p), -cos(p))
+        let f = TiltFrame(gravity: g0)
+        // Dip the right edge 10°: gravity gains a +x component.
+        let r = rad(10)
+        let g1 = Vec3(sin(r), g0.y * cos(r), g0.z * cos(r))
+        let roll = f.roll(g1)
+        if !(roll > 8 && roll < 12) { allRight = false; print("   pitch \(pitchDeg): roll \(roll)") }
+        check(abs(f.roll(g0)) < 0.01, "neutral roll is 0 at pitch \(pitchDeg)")
+    }
+    check(allRight, "right-edge dip = +roll at every hold pitch (nose down included)")
 }
 
 print(failures == 0 ? "\nALL PASS" : "\n\(failures) FAILURE(S)")

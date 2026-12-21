@@ -71,7 +71,7 @@ final class GameSim {
     /// Degrees of side tilt ignored around level (sensor noise, hand tremor).
     static let steerDeadzone = 1.8
     /// Degrees of side tilt (after the deadzone) for full lock.
-    static let steerFullTilt = 20.0
+    static let steerFullTilt = 15.0
     /// 0 = linear, 1 = pure cubic. Small tilts give small corrections.
     static let steerExpo = 0.3
     /// Low-pass on the steering input (1/s). High = responsive, still kills jitter.
@@ -84,8 +84,8 @@ final class GameSim {
     /// Extra swing speed when going edge to edge (snappy transitions).
     static let edgeSwitchBoost = 1.35
     /// Steering assist: input above this (0...1) turns the assist fully off.
-    static let assistReleaseSteer = 0.45
-    static let assistStrength = 0.6
+    static let assistReleaseSteer = 0.25
+    static let assistStrength = 0.4
 
     // MARK: Tuning — speed
     static let startSpeed = 13.0
@@ -135,10 +135,12 @@ final class GameSim {
     /// Coyote time after leaving a kicker lip / rail end where a pop still counts.
     static let lipCoyote = 0.15
     static let railCoyote = 0.18
+    /// Degrees of lean on a rail before you stack it.
+    static let railStackLimit = 30.0
     static let railPopMinVy = 3.2
     static let railPopMaxVy = 5.6
     /// Riding into a rail: this long (real s) to still pop onto it.
-    static let railLatePopGrace = 0.12
+    static let railLatePopGrace = 0.3
 
     // MARK: Tuning — air
     static let hangBand = 2.0          // |vy| (m/s) where gravity eases off near the apex
@@ -174,7 +176,7 @@ final class GameSim {
     private(set) var popups: [Popup] = []
     private(set) var countdown = 3.5
     private(set) var hint: String?
-    private(set) var balance = 0.0          // degrees, ±25 = stack it
+    private(set) var balance = 0.0          // degrees, ±railStackLimit = stack it
     private(set) var tricksLanded = 0
     private(set) var bestTrick: (name: String, points: Int)?
     private(set) var ridingSwitch = false
@@ -243,18 +245,7 @@ final class GameSim {
     }
 
     // Private
-    private var steerFrame = TiltFrame(gravity: Vec3(0, -0.7, -0.7)) {
-        didSet { rollBias = 0; pitchBias = 0 }
-    }
-    /// Slow auto-recenter: the neutral drifts toward how you naturally hold the
-    /// phone while riding straight, but never while you're carving on purpose.
-    private(set) var rollBias = 0.0
-    private(set) var pitchBias = 0.0
-    static let recenterTimeRoll = 4.0
-    static let recenterTimePitch = 7.0
-    static let recenterRollLimit = 6.0
-    static let recenterPitchLimit = 8.0
-    static let recenterRateLimit = 0.52   // rad/s
+    private var steerFrame = TiltFrame(gravity: Vec3(0, -0.7, -0.7))
     private var clock = 0.0
     private var nextPopupID = 0
     private(set) var frameEvents: [FeelEvent] = []
@@ -563,25 +554,18 @@ final class GameSim {
             authority = regripTimer > Self.regripRamp ? 0 : 1 - regripTimer / Self.regripRamp
         }
         if input.inFreefall { authority = 0 }
-        // Tested on device: positive roll needs to steer left.
+        // Right edge dipped = positive roll = carve right. No auto-recenter here:
+        // a drifting neutral made gentle carves "unwind" into the opposite turn.
         let rawRoll = steerFrame.roll(input.gravity)
         let rawPitch = steerFrame.pitch(input.gravity)
-        if state == .riding && authority >= 1 {
-            let rate = input.rotationRate.length
-            let calm = max(0, 1 - rate / Self.recenterRateLimit)
-            let wr = max(0, 1 - abs(rawRoll - rollBias) / Self.recenterRollLimit) * calm
-            let wp = max(0, 1 - abs(rawPitch - pitchBias) / Self.recenterPitchLimit) * calm
-            rollBias += (rawRoll - rollBias) * min(1, realDt / Self.recenterTimeRoll) * wr
-            pitchBias += (rawPitch - pitchBias) * min(1, realDt / Self.recenterTimePitch) * wp
-        }
-        var roll = -(rawRoll - rollBias)
+        var roll = rawRoll
         if settings.invertSteer { roll = -roll }
         let target = Self.steerCurve(roll: roll, sensitivity: settings.sensitivity) * authority
         steer = approach(steer, target, rate: Self.steerFilterRate, dt: realDt)
         steerInput = steer
 
         // Nose down (pitch negative) = tuck, nose up = brake.
-        let pitch = -(rawPitch - pitchBias)
+        let pitch = -rawPitch
         let p = abs(pitch) < 4 ? 0 : (pitch - 4 * (pitch > 0 ? 1 : -1))
         let leanTarget = clamp(p / 16, -1, 1) * authority
         lean = approach(lean, leanTarget, rate: 12, dt: realDt)
@@ -758,7 +742,7 @@ final class GameSim {
             let lateral = abs(position.x - r.x)
             if r.isBox {
                 if lateral < r.width / 2 + 0.3 {
-                    if r.zStart - position.z < 4 {
+                    if r.zStart - position.z < 8 {
                         yawAtTakeoff = groundYawRef
                         snapToRail(i, yaw: 0, late: false)
                     } else {
@@ -1118,12 +1102,12 @@ final class GameSim {
 
         // Rail magnetism in the air: if you're close to a rail line, drift onto it.
         if airKind == .ollie || trickPhase == .straight {
-            for r in course.rails where position.z > r.zEnd + 1 && position.z < r.zStart + 14 {
+            for r in course.rails where position.z > r.zEnd + 1 && position.z < r.zStart + 22 {
                 let dx = r.x - position.x
-                let reach = r.isBox ? r.width / 2 + 2.2 : 2.4
+                let reach = r.isBox ? r.width / 2 + 3.5 : 4.0
                 guard abs(dx) < reach else { continue }
-                if abs(steer) > 0.5 && (steer > 0) != (dx > 0) { continue }
-                velocity.x = approach(velocity.x, clamp(dx * 4, -5, 5), rate: 5, dt: dt)
+                if abs(steer) > 0.6 && (steer > 0) != (dx > 0) { continue }
+                velocity.x = approach(velocity.x, clamp(dx * 4, -6, 6), rate: 7, dt: dt)
                 break
             }
         }
@@ -1155,12 +1139,12 @@ final class GameSim {
         // Land on a rail / box?
         if airKind == .ollie || trickPhase == .straight {
             for (i, r) in course.rails.enumerated() {
-                let tol = r.isBox ? r.width / 2 + 0.9 : 1.2
+                let tol = r.isBox ? r.width / 2 + 1.4 : 2.0
                 let rh = r.height(atZ: position.z)
                 if abs(position.x - r.x) < tol,
-                   position.z <= r.zStart + 0.5, position.z > r.zEnd + 1,
-                   position.y >= rh - 0.3, position.y <= rh + 1.5,
-                   velocity.y <= 0.3 {
+                   position.z <= r.zStart + 1.5, position.z > r.zEnd + 1,
+                   position.y >= rh - 0.6, position.y <= rh + 1.5,
+                   velocity.y <= 1.0 {
                     endGrab()
                     bestGrab = nil
                     snapToRail(i, yaw: input.yawSinceLift - yawAtTakeoff, late: false)
@@ -1561,13 +1545,14 @@ final class GameSim {
                 var measured = f.roll(input.gravity)
                 if settings.invertSteer { measured = -measured }
                 let lean = measured + grind.drift
-                let instability = r.isBox ? 1.1 : 1.6
+                let instability = r.isBox ? 0.8 : 1.15
                 var wobble: Double
                 switch kind {
                 case .fiftyFifty: wobble = 7
                 case .boardslide: wobble = 10
                 case .lipslide: wobble = 12
                 }
+                wobble *= 0.75
                 if r.isBox { wobble *= 0.6 }
                 if grind.sketchy { wobble *= 1.4 }
                 let t = grind.time + grind.phase
@@ -1575,12 +1560,12 @@ final class GameSim {
                 grind.drift += (instability * lean + push) * dt
                 balance = lean
                 pose.bodyLean = clamp(lean * 1.4, -40, 40)
-                if abs(lean) > 25 {
+                if abs(lean) > Self.railStackLimit {
                     bail("Lost it on the rail", severity: 0.7)
                     return
                 }
                 // Balance warnings, rate-limited, re-fired sooner when it gets worse.
-                let danger = abs(lean) / 25
+                let danger = abs(lean) / Self.railStackLimit
                 if danger > 0.55 {
                     let sev = clamp((danger - 0.55) / 0.45, 0, 1)
                     let bucket = Int(sev * 4)
@@ -1767,7 +1752,7 @@ final class GameSim {
         f.onGround = state == .riding
         f.airborne = state == .air
         f.grinding = state == .grind
-        f.balance01 = clamp(balance / 25, -1, 1)
+        f.balance01 = clamp(balance / GameSim.railStackLimit, -1, 1)
         if case .window = trickPhase, state == .air { f.slowMo = true }
         if case .tossing = trickPhase, state == .air { f.tossing = true }
         f.timeScale = timeScale
@@ -1785,7 +1770,7 @@ final class GameSim {
         f.trickProgress = trickProgress
         f.spinRate = spinRate
         f.grabbing = grabActive != nil && state == .air
-        f.railDanger = state == .grind ? clamp(abs(balance) / 25, 0, 1) : 0
+        f.railDanger = state == .grind ? clamp(abs(balance) / GameSim.railStackLimit, 0, 1) : 0
         f.comboHeat = combo > 1 ? clamp(comboTimer / Self.comboWindow, 0, 1) : 0
         return f
     }
