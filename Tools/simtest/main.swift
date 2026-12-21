@@ -100,7 +100,7 @@ func isSubsequence(_ wanted: [String], of names: [String]) -> Bool {
 /// Returns all event names and the events themselves.
 func kickerRun(rot: TossRotation?, popBeforeLip: Double? = nil, tossSeconds: Double = 0.5,
                startZ: Double = -60, x: Double = 0, speed: Double = 20) -> (names: [String], events: [FeelEvent], sim: GameSim, apex: Double) {
-    let sim = GameSim()
+    let sim = GameSim(course: .classic)
     sim.debugPlace(x: x, z: startZ, speed: speed)
     var input = SimInput()
     input.gravity = hold
@@ -147,7 +147,7 @@ func kickerRun(rot: TossRotation?, popBeforeLip: Double? = nil, tossSeconds: Dou
 
 print("--- countdown")
 do {
-    let sim = GameSim()
+    let sim = GameSim(course: .classic)
     var names: [String] = []
     var ticks: [Int] = []
     for _ in 0..<(60 * 4) {
@@ -163,7 +163,7 @@ do {
 
 print("--- steering")
 func steerStep(from: Double, to: Double, speed: Double) -> (t90: Double, final: Double) {
-    let sim = GameSim()
+    let sim = GameSim(course: .classic)
     sim.debugPlace(z: -20, speed: speed)
     var input = SimInput()
     input.gravity = tilt(from)
@@ -194,7 +194,7 @@ do {
     let inv = GameSim.steerCurve(roll: GameSim.tiltForSteer(0.37))
     check(abs(inv - 0.37) < 1e-4, "tiltForSteer inverts steerCurve")
     // Soft wall: holding full tilt into the edge never hits the hard limit hard.
-    let sim = GameSim()
+    let sim = GameSim(course: .classic)
     sim.debugPlace(z: -20, speed: 20)
     var input = SimInput()
     input.gravity = tilt(30)
@@ -207,7 +207,7 @@ do {
 
 print("--- speed")
 do {
-    let sim = GameSim()
+    let sim = GameSim(course: .classic)
     sim.debugPlace(z: 0, speed: 13)
     var input = SimInput()
     input.gravity = hold
@@ -227,7 +227,7 @@ do {
 
 print("--- ollie")
 func ollieApex(_ strength: Double) -> (apex: Double, events: [String]) {
-    let sim = GameSim()
+    let sim = GameSim(course: .classic)
     sim.debugPlace(z: -20, speed: 16)
     var input = SimInput()
     input.gravity = hold
@@ -360,7 +360,7 @@ do {
 print("--- rails")
 do {
     // Ollie onto the rail with a 180 = spin-on, then hold a lean to get warnings.
-    let sim = GameSim()
+    let sim = GameSim(course: .classic)
     let rail = sim.course.rails[0]
     sim.debugPlace(x: rail.x, z: rail.zStart + 14, speed: 20)
     var input = SimInput()
@@ -392,7 +392,7 @@ do {
     check(names.contains("railBalanceWarning") && minGap >= 0.11, String(format: "balance warnings rate-limited (min gap %.2fs)", minGap))
 
     // Neutral balance: clean 180-on 50-50, popped exit into the air.
-    let sim2 = GameSim()
+    let sim2 = GameSim(course: .classic)
     sim2.debugPlace(x: rail.x, z: rail.zStart + 14, speed: 20)
     input = SimInput()
     input.gravity = hold
@@ -428,7 +428,7 @@ do {
     var ok = true
     var finished = 0
     for run in 0..<6 {
-        let sim = GameSim()
+        let sim = GameSim(course: .classic)
         var input = SimInput()
         var roll = 0.0
         for _ in 0..<(60 * 150) {
@@ -460,7 +460,7 @@ do {
 // MARK: - Full course bot
 
 print("--- full run bot")
-let sim = GameSim()
+let sim = GameSim(course: .classic)
 var input = SimInput()
 var lastPopupID = 0
 var tossPlan: (start: Double, rot: TossRotation)? = nil
@@ -524,6 +524,635 @@ check(sim.state == .finished && bails == 0 && sim.tricksLanded >= 3, "bot finish
 check(runEvents.filter { $0 == "railLock" }.count == 2, "bot hit rail + box")
 check(runEvents.contains("comboUp") && runEvents.contains("namedCombo"), "combo chain across the course")
 check(runEvents.first == "countdownTick" && runEvents.contains("go") && runEvents.last == "finish", "run starts with countdown and ends with finish")
+
+// MARK: - Big park
+
+print("--- park layout")
+let park = Course.standard
+do {
+    check(park.name == "Aurora Peak Park" && park.finishZ < -1200 && park.halfWidth >= 30,
+          "park '\(park.name)': \(Int(-park.finishZ)) m long, \(Int(park.halfWidth * 2)) m wide")
+    let feats = park.featureLines
+    let kinds = Set(feats.map { "\($0.kind)" })
+    check(kinds.isSuperset(of: ["kicker", "hip", "rail", "box", "terrain"]),
+          "feature kinds \(kinds.sorted()) (\(park.kickers.count) kickers, \(park.rails.count) rails/boxes, \(park.mounds.count) shapes)")
+    var inside = true
+    for k in park.kickers {
+        let w = k.width / 2 + 1
+        for (s, t) in [(0.0, -w), (0.0, w), (k.length, -w), (k.length, w)] {
+            let x = k.x + s * sin(k.yaw) + t * cos(k.yaw)
+            if abs(x) > park.halfWidth - 1 { inside = false; print("  kicker outside run: \(k.name) x \(x)") }
+        }
+    }
+    for r in park.rails where abs(r.x) > park.halfWidth - 3 { inside = false; print("  rail outside: \(r.name)") }
+    check(inside, "every feature sits inside the run")
+    // Run-in: the 20 m uphill of each feature's start is clean snow at its approach x
+    // (no other feature, no terrain shape), so you can line up after respawning.
+    var clear = true
+    for f in feats where f.kind != .terrain {
+        var z = f.zStart + 20
+        let base = park.terrainHeight(x: f.x, z: f.zStart + 1)
+        while z > f.zStart + 1.5 {
+            let k = park.kicker(atX: f.x, z: z)
+            let rail = park.rails.first { z <= $0.zStart + 0.5 && z >= $0.zEnd - 0.5 && abs($0.x - f.x) < 1.5 }
+            let terr = abs(park.terrainHeight(x: f.x, z: z) - base)
+            if k != nil || rail != nil || terr > 0.35 {
+                clear = false
+                print("  run-in of \(f.name) (\(f.line.map { $0.title } ?? "-"), z \(Int(f.zStart))) blocked at z \(Int(z)) terr \(terr)")
+                break
+            }
+            z -= 1
+        }
+    }
+    check(clear, "every feature has a clean 20 m run-in")
+    // Rails never sit on sculpted terrain.
+    let railsFlat = park.rails.allSatisfy { r in
+        stride(from: r.zStart, through: r.zEnd, by: -1.0).allSatisfy { abs(park.terrainHeight(x: r.x, z: $0)) < 0.05 }
+    }
+    check(railsFlat, "rails and boxes stand on flat snow")
+    // Features on different lines don't overlap.
+    var overlap = false
+    for m in park.mounds {
+        for k in park.kickers where k.line != m.line && !k.sculpted {
+            let l = m.local(x: k.lipX, z: k.zLip)
+            if abs(l.t) < m.halfWidth + m.skirt && l.s > m.sRange.lo && l.s < m.sRange.hi { overlap = true; print("  \(k.name) inside \(m.name)") }
+        }
+        for r in park.rails where r.line != m.line {
+            if m.height(x: r.x, z: (r.zStart + r.zEnd) / 2) != 0 { overlap = true; print("  \(r.name) inside \(m.name)") }
+        }
+    }
+    check(!overlap, "lines don't collide (no feature inside another line's shape)")
+    let lines = Set(park.featureLines.compactMap { $0.line })
+    check(lines == [.jump, .jib, .freeride, .finale], "three lines + finale")
+}
+
+// MARK: Park bots
+
+/// Rides `plan` (features in order) down the park, aiming, controlling speed,
+/// throwing tricks on kickers and balancing rails. Returns a summary.
+struct BotResult {
+    var finished = false
+    var bails = 0
+    var bailReasons: [String] = []
+    var launches: [String] = []
+    var grinds: [String] = []
+    var terrain: [String] = []
+    var spots: [LandingSpot] = []
+    var events: [String] = []
+    var score = 0
+    var time = 0.0
+    var maxCombo = 1
+}
+
+func parkBot(plan: [FeatureLine], course: Course = park, verbose: Bool = false, tossAll: Bool = true,
+             maxSeconds: Double = 240) -> BotResult {
+    let sim = GameSim(course: course)
+    var input = SimInput()
+    input.gravity = hold
+    var res = BotResult()
+    var simT = 0.0
+    var tossPlan: (start: Double, rot: TossRotation)?
+    var tossIdx = 0
+    let tosses = [TossRotation(x: 0, y: 0, z: 362), TossRotation(x: 358, y: 0, z: 0), TossRotation(x: 0, y: 0, z: -540),
+                  TossRotation(x: 0, y: 0, z: 718), TossRotation(x: 0, y: 0, z: -365)]
+    var lifted = Set<Int>()
+    var popped = Set<Int>()
+    var lastState = sim.state
+    var lastPopup = 0
+    var roll = 0.0
+    var planIdx = 0
+    var seenTerrain = Set<Int>()
+    for _ in 0..<Int(60 * maxSeconds) {
+        simT += frame
+        input.events = []
+        input.tossLive = nil
+        let z = sim.position.z, x = sim.position.x
+        // Next planned feature still ahead.
+        while planIdx < plan.count {
+            let f = plan[planIdx]
+            let passed: Bool
+            switch f.kind {
+            case .terrain: passed = z < f.zEnd
+            case .rail, .box: passed = z < f.zEnd - 1 && !sim.isGrinding
+            default: passed = z < f.zEnd - 1
+            }
+            if passed { planIdx += 1 } else { break }
+        }
+        let next = planIdx < plan.count ? plan[planIdx] : nil
+        var targetX = 0.0
+        var targetSpeed: Double?
+        if let f = next {
+            if (z - f.zStart > -1 && z - f.zStart < 95) || (f.kind == .terrain && z - f.zStart < 95) {
+                targetX = f.x
+                if f.kind == .terrain {
+                    let m = course.mounds[f.index]
+                    if m.kind == .berm && z <= m.maxZ + 5 && z > m.minZ + 25 {
+                        // Carve up the bank.
+                        targetX = m.yaw < 0 ? m.x - 5 : m.x + 5
+                    }
+                }
+                if f.kind == .kicker || f.kind == .hip { targetSpeed = f.entrySpeed }
+            } else if let g = course.guide(f.line ?? .jump) {
+                targetX = g.x(atZ: z - 25)
+            }
+        }
+        // Steer around features that aren't in the plan (a rail you didn't
+        // want sits on the line you're cruising down).
+        if !sim.isGrinding {
+            for fl in course.featureLines where fl.kind != .terrain {
+                if let f = next, fl.kind == f.kind && fl.index == f.index { continue }
+                if let f = next, fl.zStart <= f.zStart { continue }
+                guard z > fl.zEnd - 2, z - fl.zStart < 30 else { continue }
+                let clearance = fl.halfWidth + 3
+                if abs(targetX - fl.x) < clearance {
+                    targetX = fl.x + (x >= fl.x ? clearance : -clearance)
+                }
+            }
+        }
+        let desired = clamp((targetX - x) * 0.22, -0.75, 0.75)
+        if sim.isGrinding {
+            roll += sim.balance * 0.25
+        } else {
+            roll = GameSim.tiltForSteer(clamp(desired / GameSim.maxCarve, -1, 1))
+        }
+        var pitch = 0.0
+        if sim.state == .riding, let ts = targetSpeed {
+            if sim.speed > ts + 0.6 { pitch = -12 } else if sim.speed < ts - 1.0 { pitch = 22 }
+        }
+        // Hold the phone level through the countdown (that's when it calibrates).
+        input.gravity = sim.state == .countdown ? hold : tilt(roll, pitch: pitch)
+
+        // Rails: pop on in time; boxes are ridden onto.
+        if let f = next, f.kind == .rail, sim.state == .riding, !lifted.contains(f.index),
+           abs(x - f.x) < 0.7, z - f.zStart > 0, z - f.zStart < sim.speed * 0.32 {
+            lifted.insert(f.index)
+            input.events.append(.lift)
+            input.liftStrength = 1
+            input.yawSinceLift = 0
+        }
+        if sim.isGrinding, let f = next, f.kind == .rail || f.kind == .box, !popped.contains(f.index),
+           z < f.zEnd + 3 {
+            popped.insert(f.index)
+            input.events.append(.lift)
+            input.liftStrength = 0.6
+        }
+        if sim.state == .riding { input.yawSinceLift = 0 }
+
+        // Kicker tricks.
+        if case .window = sim.trickPhase, tossPlan == nil, tossAll {
+            tossPlan = (simT, tosses[tossIdx % tosses.count])
+            tossIdx += 1
+            input.events.append(.tossStart)
+        }
+        if let tp = tossPlan {
+            if simT - tp.start < 0.6 {
+                input.inFreefall = true
+                let f = (simT - tp.start) / 0.6
+                input.tossLive = TossRotation(x: tp.rot.x * f, y: tp.rot.y * f, z: tp.rot.z * f)
+            } else {
+                input.inFreefall = false
+                input.events.append(.tossCatch(tp.rot, airTime: 0.6))
+                tossPlan = nil
+            }
+        }
+        let evs = sim.step(realDt: frame, input: input)
+        for e in evs {
+            res.events.append(evName(e))
+            switch e {
+            case .kickerLaunch: res.launches.append(sim.lastFeature?.name ?? "?")
+            case .railLock: res.grinds.append(sim.lastFeature?.name ?? "?")
+            case .land: res.spots.append(sim.lastLandingSpot)
+            case .comboUp(let c): res.maxCombo = max(res.maxCombo, c)
+            default: break
+            }
+        }
+        if let f = sim.lastFeature, f.kind == .terrain, !seenTerrain.contains(f.index) {
+            seenTerrain.insert(f.index)
+            res.terrain.append(f.name)
+        }
+        for p in sim.popups where p.id > lastPopup {
+            lastPopup = p.id
+            if verbose { print(String(format: "   z=%.0f x=%.1f v=%.1f POPUP %@ %@", sim.position.z, sim.position.x, sim.speed, p.title, p.subtitle)) }
+            if p.style == .bail { res.bailReasons.append(p.subtitle) }
+        }
+        if sim.state != lastState {
+            if verbose && (sim.state == .bailed || lastState == .bailed) {
+                print(String(format: "   t=%.1f z=%.1f x=%.1f v=%.1f %@ -> %@", simT, sim.position.z, sim.position.x, sim.speed, "\(lastState)", "\(sim.state)"))
+            }
+            if sim.state == .bailed { res.bails += 1 }
+            lastState = sim.state
+        }
+        if sim.state == .finished { res.finished = true; break }
+    }
+    res.score = sim.score
+    res.time = simT
+    return res
+}
+
+/// The features a line rider aims for: one per z slot (the garden offers a rail
+/// or a box side by side; take the first), plus the finale.
+func linePlan(_ line: ParkLine) -> [FeatureLine] {
+    var out: [FeatureLine] = []
+    for f in park.features(on: line) + park.features(on: .finale) where !out.contains(where: { abs($0.zStart - f.zStart) < 1 }) {
+        out.append(f)
+    }
+    return out.sorted { $0.zStart > $1.zStart }
+}
+
+print("--- park line bots")
+for line in [ParkLine.jump, .jib, .freeride] {
+    let plan = linePlan(line)
+    let r = parkBot(plan: plan, verbose: true)
+    let kickers = plan.filter { $0.kind == .kicker || $0.kind == .hip }.count
+    let rails = plan.filter { $0.kind == .rail || $0.kind == .box }.count
+    let terrain = plan.filter { $0.kind == .terrain }.count
+    print(String(format: "  %@: %.1fs score %d, launches %@, grinds %@, terrain %@, spots %@", line.title, r.time, r.score,
+                 "\(r.launches)", "\(r.grinds)", "\(r.terrain)", "\(r.spots.map { "\($0)" })"))
+    check(r.finished && r.bails == 0, "\(line.title): finished clean (bails \(r.bails) \(r.bailReasons))")
+    check(r.launches.count == kickers && r.grinds.count == rails && r.terrain.count == terrain,
+          "\(line.title): hit every feature (\(r.launches.count)/\(kickers) kickers, \(r.grinds.count)/\(rails) rails, \(r.terrain.count)/\(terrain) terrain)")
+    if line == .jump {
+        let bad = r.spots.filter { $0 == .knuckle || $0 == .deck }.count
+        check(bad == 0, "\(line.title): every jump cleared the knuckle (\(r.spots))")
+    }
+}
+
+print("--- park: line switcher")
+do {
+    func pick(_ name: String, _ line: ParkLine, near z: Double) -> FeatureLine {
+        park.featureLines.filter { $0.name == name && $0.line == line }.min { abs($0.zStart - z) < abs($1.zStart - z) }!
+    }
+    let plan = [pick("Small Table", .jump, near: -110), pick("Kinked Rail", .jib, near: -280),
+                pick("Banked Turn", .freeride, near: -400), pick("Down Rail", .jib, near: -540),
+                pick("Gap Jump", .jump, near: -790), pick("Long Rail", .jib, near: -925),
+                pick("Mega Table", .finale, near: -1150)]
+    let r = parkBot(plan: plan)
+    print("  switcher: launches \(r.launches) grinds \(r.grinds) terrain \(r.terrain) max combo \(r.maxCombo)")
+    check(r.finished && r.bails == 0, "line switcher finished clean (bails \(r.bails) \(r.bailReasons))")
+    check(r.launches == ["Small Table", "Gap Jump", "Mega Table"] && r.grinds == ["Kinked Rail", "Down Rail", "Long Rail"]
+          && r.terrain.contains("Banked Turn"), "line switcher hit all 7 features across jump / jib / freeride")
+}
+
+print("--- park: rails follow their profile")
+/// Pops onto rail `ri` from 20 m uphill and records (z, y, pitch, speed) while grinding.
+func grindRun(_ ri: Int) -> (samples: [(z: Double, y: Double, pitch: Double, speed: Double)], names: [String], sim: GameSim) {
+    let r = park.rails[ri]
+    let sim = GameSim(course: park)
+    sim.debugPlace(x: r.x, z: r.zStart + 20, speed: 22)
+    var input = SimInput()
+    input.gravity = hold
+    var names: [String] = []
+    var samples: [(Double, Double, Double, Double)] = []
+    var lifted = false
+    var roll = 0.0
+    for _ in 0..<(60 * 5) {
+        input.events = []
+        let d = sim.position.z - r.zStart
+        if !lifted && !r.isBox && sim.state == .riding && d > 0 && d < sim.speed * 0.32 {
+            input.events = [.lift]; input.liftStrength = 1; lifted = true
+        }
+        if sim.isGrinding { roll += sim.balance * 0.25 } else { roll = 0 }
+        input.gravity = sim.isGrinding ? tilt(roll) : hold
+        names += sim.step(realDt: frame, input: input).map(evName)
+        if sim.isGrinding { samples.append((sim.position.z, sim.position.y, sim.surfacePitch, sim.speed)) }
+        if names.contains("railExit") || sim.state == .bailed { break }
+    }
+    return (samples, names, sim)
+}
+do {
+    let di = park.rails.firstIndex { $0.name == "Down Rail" }!
+    let dr = park.rails[di]
+    let g = grindRun(di)
+    let follows = g.samples.allSatisfy { abs($0.y - dr.height(atZ: $0.z)) < 1e-6 }
+    let drop = (g.samples.first?.y ?? 0) - (g.samples.last?.y ?? 0)
+    let mid = g.samples[g.samples.count / 2]
+    check(g.names.contains("railLock") && !g.names.contains("bail") && follows && drop > 0.5,
+          String(format: "down rail: grind follows the slope (%.2f m drop over %d frames)", drop, g.samples.count))
+    check(mid.pitch < -0.02, String(format: "down rail: rider pitched nose-down mid-rail (%.3f rad)", mid.pitch))
+    let fi = park.rails.firstIndex { $0.name == "Flat Rail" }!
+    let fg = grindRun(fi)
+    let gainDown = (g.samples.last!.speed - g.samples.first!.speed) / Double(g.samples.count)
+    let gainFlat = (fg.samples.last!.speed - fg.samples.first!.speed) / Double(fg.samples.count)
+    check(gainDown > gainFlat, String(format: "down rail pulls harder than a flat rail (%.4f vs %.4f m/s per frame)", gainDown, gainFlat))
+
+    let ki = park.rails.firstIndex { $0.name == "Kinked Rail" }!
+    let kr = park.rails[ki]
+    let kg = grindRun(ki)
+    let flatPart = kg.samples.filter { $0.z < kr.knots[0].z - 3 && $0.z > kr.knots[1].z + 0.5 }
+    let downPart = kg.samples.filter { $0.z < kr.knots[1].z - 4 && $0.z > kr.knots[2].z + 2 }
+    let flatOK = !flatPart.isEmpty && flatPart.allSatisfy { abs($0.y - kr.knots[0].h) < 1e-6 && abs($0.pitch) < 0.03 }
+    let downOK = downPart.count > 3 && zip(downPart, downPart.dropFirst()).allSatisfy { $1.y < $0.y }
+        && downPart.allSatisfy { $0.pitch < -0.01 && abs($0.y - kr.height(atZ: $0.z)) < 1e-6 }
+    if !(flatOK && downOK) || kg.names.contains("bail") { print("    kinked events:", kg.names, kg.samples.count) }
+    check(kg.names.contains("railLock") && !kg.names.contains("bail") && flatOK && downOK,
+          "kinked rail: flat section stays level, slide follows the kink down (\(flatPart.count) flat / \(downPart.count) down frames)")
+    let dfd = park.rails.firstIndex { $0.name == "Down-Flat-Down" }!
+    let dg = grindRun(dfd)
+    check(dg.names.contains("railLock") && !dg.names.contains("bail")
+          && dg.samples.allSatisfy { abs($0.y - park.rails[dfd].height(atZ: $0.z)) < 1e-6 },
+          "down-flat-down rail: grind follows every knot")
+    let dbi = park.rails.firstIndex { $0.name == "Down Box" }!
+    let db = grindRun(dbi)
+    check(db.names.contains("railLock") && !db.names.contains("bail") && (db.samples.first!.y - db.samples.last!.y) > 0.15,
+          "down box: ride on and slide down it")
+}
+
+print("--- park: jumps")
+/// Rides straight at kicker `ki` from 25 m out at `speed` (optional pop), no trick.
+/// Returns the landing spot, impact, verdict and events.
+func jumpRun(_ ki: Int, speed: Double, pop: Bool = false, startBack: Double = 25)
+    -> (spot: LandingSpot, impact: Double, vn: Double, quality: LandingQuality?, names: [String], popups: [String], sim: GameSim, launchVx: Double, landX: Double) {
+    let k = park.kickers[ki]
+    let sim = GameSim(course: park)
+    sim.debugPlace(x: k.x, z: k.zStart + startBack, speed: speed)
+    var input = SimInput()
+    input.gravity = hold
+    var names: [String] = []
+    var popups: [String] = []
+    var impact = -1.0
+    var quality: LandingQuality?
+    var launched = false
+    var popped = false
+    var launchVx = 0.0
+    var lastPopup = 0
+    for _ in 0..<(60 * 8) {
+        input.events = []
+        if pop && !popped && sim.state == .riding, let kk = sim.course.kicker(atX: sim.position.x, z: sim.position.z) {
+            if kk.length - kk.local(x: sim.position.x, z: sim.position.z).s < 0.05 * sim.speed {
+                input.events = [.lift]; input.liftStrength = 1; popped = true
+            }
+        }
+        // Keep the speed you were given up to the lip.
+        if sim.state == .riding && !launched { input.gravity = tilt(0, pitch: sim.speed < speed - 0.3 ? 22 : (sim.speed > speed + 0.3 ? -10 : 0)) }
+        else { input.gravity = hold }
+        for e in sim.step(realDt: frame, input: input) {
+            names.append(evName(e))
+            if case .kickerLaunch = e { launchVx = sim.velocity.x; launched = true }
+            if case .land(let q, let i) = e, impact < 0 { impact = i; quality = q }
+        }
+        for p in sim.popups where p.id > lastPopup { lastPopup = p.id; popups.append(p.title) }
+        if launched && sim.state != .air { break }
+    }
+    return (sim.lastLandingSpot, impact, sim.lastLandingNormalSpeed, quality, names, popups, sim, launchVx, sim.position.x)
+}
+do {
+    let gi = park.kickers.firstIndex { $0.name == "Gap Jump" }!
+    var knuckle: (Double, Double, Double, LandingQuality?, [String])?
+    var sweet: (Double, Double, Double, LandingQuality?)?
+    var v = 20.0
+    while v < 29 {
+        let r = jumpRun(gi, speed: v)
+        if r.spot == .knuckle && knuckle == nil { knuckle = (v, r.impact, r.vn, r.quality, r.popups) }
+        if r.spot == .sweet && sweet == nil && v > 24 { sweet = (v, r.impact, r.vn, r.quality) }
+        v += 0.25
+    }
+    let over = jumpRun(gi, speed: 30, pop: true)
+    let short = jumpRun(gi, speed: 15)
+    if let k = knuckle, let s = sweet {
+        print(String(format: "  gap: knuckle @%.2f m/s impact %.2f vn %.1f %@ | sweet @%.2f impact %.2f vn %.1f %@ | overshoot %@ vn %.1f | short: %@",
+                     k.0, k.1, k.2, "\(k.3.map { "\($0)" } ?? "-")", s.0, s.1, s.2, "\(s.3.map { "\($0)" } ?? "-")",
+                     "\(over.spot)", over.vn, "\(short.spot)"))
+        check(k.3 == .sketchy && k.4.contains("KNUCKLE"), "gap jump: knuckle landing = sketchy + KNUCKLE")
+        check(s.3 == .clean && s.1 < k.1 && s.2 < k.2, "gap jump: landing slope = clean and softer than the knuckle")
+        check(over.vn > s.2 + 4 && over.impact > s.1, "gap jump: overshooting to the flat hits harder")
+    } else {
+        check(false, "gap jump: found knuckle and sweet-spot speeds (\(String(describing: knuckle)), \(String(describing: sweet)))")
+    }
+    // Way too slow: you drop into the ditch and ride straight into the landing face.
+    var shortNames: [String] = []
+    var shortPopups: [String] = []
+    do {
+        let sim = GameSim(course: park)
+        let k = park.kickers[gi]
+        sim.debugPlace(x: k.x, z: k.zStart + 25, speed: 15)
+        var input = SimInput()
+        input.gravity = hold
+        var lastPopup = 0
+        for _ in 0..<(60 * 8) where !shortNames.contains("bail") {
+            shortNames += sim.step(realDt: frame, input: input).map(evName)
+            for p in sim.popups where p.id > lastPopup { lastPopup = p.id; shortPopups.append(p.title + " " + p.subtitle) }
+        }
+    }
+    check(shortNames.contains("bail") && shortPopups.contains { $0.hasPrefix("STACKED IT") },
+          "gap jump: coming up short into the face slams (\(shortPopups))")
+
+    // Small table: casing the deck at low speed is sketchy, not a slam.
+    let ti = park.kickers.firstIndex { $0.name == "Small Table" }!
+    let cased = jumpRun(ti, speed: 18)
+    check(cased.spot == .deck && cased.quality == .sketchy && !cased.names.contains("bail"),
+          "small table: casing the deck = sketchy (\(cased.spot) \(cased.popups))")
+
+    // Step-up then step-down.
+    let si = park.kickers.firstIndex { $0.name == "Step-Up" }!
+    let su = park.kickers[si]
+    let sd = park.kickers[si + 1]
+    let up = jumpRun(si, speed: 26)
+    let deckY = up.sim.position.y
+    check(!up.names.contains("bail") && abs(deckY - sd.baseY) < 0.05 && up.sim.state == .riding,
+          String(format: "step-up: lands up on the deck (y %.2f, deck %.2f)", deckY, sd.baseY))
+    // Keep riding the same sim off the step-down.
+    let sim = up.sim
+    var input = SimInput()
+    input.gravity = hold
+    var names: [String] = []
+    var launched = false
+    for _ in 0..<(60 * 8) {
+        names += sim.step(realDt: frame, input: input).map(evName)
+        if sim.state == .air { launched = true }
+        if launched && sim.state != .air { break }
+    }
+    check(names.contains("kickerLaunch") && sim.lastFeature?.name == "Step-Down" && !names.contains("bail")
+          && sim.lastLandingSpot == .sweet,
+          "step-down: launches off the deck end and lands on its landing (\(sim.lastLandingSpot))")
+    _ = su
+
+    // Hips throw you sideways, toward the ramp's angle.
+    for hi in park.kickers.indices where park.kickers[hi].isHip {
+        let h = park.kickers[hi]
+        let r = jumpRun(hi, speed: 25)
+        let sideways = r.launchVx * h.yaw > 0 && abs(r.launchVx) > 4
+        let moved = (r.landX - h.x) * (h.yaw > 0 ? 1 : -1)
+        check(sideways && moved > 5 && !r.names.contains("bail") && abs(r.landX) < park.halfWidth - 1,
+              String(format: "%@ (yaw %+.2f): launch vx %+.1f, lands %.1f m sideways at x %.1f", h.name, h.yaw, r.launchVx, moved, r.landX))
+    }
+}
+
+print("--- park: rollers")
+do {
+    let m = park.mounds.first { $0.kind == .rollers }!
+    // Rolling through at speed: the crests throw you into small natural airs.
+    let sim = GameSim(course: park)
+    sim.debugPlace(x: m.x, z: m.maxZ + 8, speed: 25)
+    var input = SimInput()
+    input.gravity = hold
+    var natural = 0
+    var names: [String] = []
+    var last = sim.state
+    while sim.position.z > m.minZ - 5 {
+        names += sim.step(realDt: frame, input: input).map(evName)
+        if sim.state == .air && last == .riding { natural += 1 }
+        last = sim.state
+    }
+    check(natural >= 2 && !names.contains("bail") && !names.contains("ollie"),
+          "rollers: crests throw natural airs (\(natural)) without slams")
+
+    // Roller pop: lift on the up-slope = the roller adds to your ollie.
+    let sim2 = GameSim(course: park)
+    sim2.debugPlace(x: m.x, z: m.maxZ - m.waveLength * 1.1, speed: 24)
+    var popVy = 0.0
+    var done = false
+    for _ in 0..<(60 * 3) where !done {
+        input.events = []
+        let z = sim2.position.z
+        let ahead = park.terrainHeight(x: m.x, z: z - 0.5), here = park.terrainHeight(x: m.x, z: z)
+        let s = m.local(x: m.x, z: z).s.truncatingRemainder(dividingBy: m.waveLength)
+        if sim2.state == .riding && ahead > here && s > m.waveLength * 0.3 { input.events = [.lift]; input.liftStrength = 1 }
+        let ev = sim2.step(realDt: frame, input: input)
+        if ev.contains(where: { evName($0) == "ollie" }) { popVy = sim2.velocity.y; done = true }
+    }
+    check(popVy > GameSim.ollieMaxVy + 1.0,
+          String(format: "roller pop: ollie off the up-slope leaves at %.1f m/s (flat max %.1f)", popVy, GameSim.ollieMaxVy))
+}
+
+print("--- park: respawn after a bail, per line")
+/// Rides into feature `f` from 40 m out and does something stupid on it.
+func bailOn(_ f: FeatureLine) -> (bailed: Bool, respawn: Vec3?, speed: Double, reason: String, after: [String]) {
+    let sim = GameSim(course: park)
+    // 40 m out, or just past the previous feature on the same spot.
+    var startZ = f.zStart + 40
+    for o in park.featureLines where o.kind != .terrain && abs(o.x - f.x) < 3 && o.zEnd > f.zStart && o.zEnd - 4 < startZ {
+        startZ = max(f.zStart + 15, o.zEnd - 4)
+    }
+    sim.debugPlace(x: f.x, z: startZ, speed: max(20, f.entrySpeed))
+    var input = SimInput()
+    input.gravity = hold
+    var bailed = false
+    var respawn: Vec3?
+    var reason = ""
+    var lastPopup = 0
+    var tossT = -1.0
+    var after: [String] = []
+    var lifted = false
+    var grindFrames = 0
+    var roll = 0.0
+    for _ in 0..<(60 * 14) {
+        input.events = []
+        input.tossLive = nil
+        if sim.isGrinding { grindFrames += 1 } else { grindFrames = 0 }
+        if respawn != nil {
+            // Second go: ride it properly.
+            input.gravity = hold
+            if f.kind == .rail {
+                let d = sim.position.z - f.zStart
+                if !lifted && sim.state == .riding && d > 0 && d < sim.speed * 0.32 {
+                    input.events = [.lift]; input.liftStrength = 1; lifted = true
+                }
+                if sim.isGrinding { roll += sim.balance * 0.25; input.gravity = tilt(roll) } else { roll = 0 }
+            }
+        } else {
+            switch f.kind {
+            case .kicker, .hip:
+                // Toss a sideways 265: always a slam.
+                if case .window = sim.trickPhase, tossT < 0 { tossT = 0; input.events = [.tossStart]; input.inFreefall = true }
+                if tossT >= 0 && input.inFreefall {
+                    tossT += frame
+                    if tossT > 0.5 { input.inFreefall = false; input.events = [.tossCatch(TossRotation(x: 0, y: 0, z: 265), airTime: 0.5)] }
+                }
+            case .rail, .box:
+                let d = sim.position.z - f.zStart
+                if f.kind == .rail && !lifted && sim.state == .riding && d > 0 && d < sim.speed * 0.32 {
+                    input.events = [.lift]; input.liftStrength = 1; lifted = true
+                }
+                // Lean way off the rail (once the balance frame has calibrated).
+                input.gravity = sim.isGrinding && grindFrames > 15 ? tilt(30) : hold
+            case .terrain:
+                break
+            }
+        }
+        let ev = sim.step(realDt: frame, input: input)
+        if respawn != nil { after += ev.map(evName) }
+        for p in sim.popups where p.id > lastPopup {
+            lastPopup = p.id
+            if p.style == .bail { reason = p.subtitle }
+        }
+        if sim.state == .bailed { bailed = true }
+        if bailed && respawn == nil && sim.state == .riding {
+            respawn = sim.position
+            if case .rail = f.kind { lifted = false }
+        }
+        if respawn != nil && after.contains(where: { $0 == "kickerLaunch" || $0 == "railLock" || $0 == "bail" })
+            && after.contains(where: { $0 == "land" || $0 == "railExit" || $0 == "bail" }) && sim.state == .riding { break }
+    }
+    return (bailed, respawn, 0, reason, after)
+}
+do {
+    func pick(_ name: String, _ line: ParkLine) -> FeatureLine { park.features(on: line).first { $0.name == name }! }
+    for f in [pick("Medium Table", .jump), pick("Gap Jump", .jump), pick("Down Rail", .jib), pick("Long Box", .jib),
+              pick("Hip", .freeride), pick("Side Hit", .freeride)] {
+        let r = bailOn(f)
+        let ok = r.bailed && r.respawn != nil && abs(r.respawn!.x - f.x) < 0.01
+            && abs(r.respawn!.z - (f.zStart + Course.respawnRunIn)) < 0.01
+        check(ok, String(format: "%@ %@: bail (%@) -> respawn x %.1f z %.1f (feature x %.1f z %.1f)",
+                         f.line?.title ?? "-", f.name, r.reason, r.respawn?.x ?? .nan, r.respawn?.z ?? .nan, f.x, f.zStart))
+        let again = r.after.contains("kickerLaunch") || r.after.contains("railLock")
+        check(again && !r.after.contains("bail"), "  ...and from there you ride it again clean (\(r.after.filter { $0 == "kickerLaunch" || $0 == "railLock" || $0 == "land" }))")
+    }
+    // Bail out on the rollers: respawn before them on the freeride line.
+    let rl = park.features(on: .freeride).first { $0.name == "Rollers" }!
+    let rp = park.respawnPoint(bailX: rl.x + 1, z: rl.zStart - 30, last: rl)
+    check(abs(rp.x - rl.x) < 0.01 && abs(rp.z - (rl.zStart + Course.respawnRunIn)) < 0.01, "freeride rollers: respawn uphill of them on the line")
+}
+
+do {
+    // Grinded the Down Rail, then rode into the Kinked Rail without popping:
+    // you respawn before the kinked rail, not back at the down rail.
+    let jib = park.features(on: .jib)
+    let down = jib.first { $0.name == "Down Rail" }!
+    let kinked = jib.first { $0.name == "Kinked Rail" }!
+    let p = park.respawnPoint(bailX: kinked.x, z: kinked.zStart - 1, last: down)
+    let q = park.respawnPoint(bailX: down.x, z: down.zEnd - 30, last: down)
+    check(abs(p.z - (kinked.zStart + Course.respawnRunIn)) < 0.01 && abs(q.z - (down.zStart + Course.respawnRunIn)) < 0.01,
+          String(format: "respawn picks the feature you went down on (kinked: z %.0f, down-rail runout: z %.0f)", p.z, q.z))
+}
+
+print("--- park: fuzz")
+do {
+    var rng = SeededRandom(seed: 99)
+    var ok = true
+    var finished = 0
+    for run in 0..<4 {
+        let sim = GameSim(course: park)
+        var input = SimInput()
+        var roll = 0.0
+        for _ in 0..<(60 * 400) {
+            roll = clamp(roll + rng.range(-3, 3), -40, 40)
+            input.gravity = sim.state == .countdown ? hold : tilt(roll, pitch: rng.range(-25, 25))
+            input.events = []
+            let r = rng.unit()
+            if r < 0.01 { input.events.append(.lift) }
+            else if r < 0.015 { input.events.append(.tossStart); input.inFreefall = true }
+            else if r < 0.02 {
+                input.inFreefall = false
+                input.events.append(.tossCatch(TossRotation(x: rng.range(-400, 400), y: rng.range(-90, 90), z: rng.range(-800, 800)), airTime: 0.4))
+            } else if r < 0.022 { input.events.append(.tossCancel); input.inFreefall = false }
+            input.liftStrength = rng.unit()
+            input.yawSinceLift += rng.range(-5, 5)
+            input.grabZone = rng.unit() < 0.3 ? .nose : nil
+            input.tossLive = input.inFreefall ? TossRotation(x: 0, y: 0, z: rng.range(-300, 300)) : nil
+            sim.step(realDt: rng.range(0.008, 0.05), input: input)
+            let vals = [sim.position.x, sim.position.y, sim.position.z, sim.speed, sim.heading, sim.timeScale,
+                        sim.pose.spin, sim.pose.flip, sim.pose.roll, sim.pose.crouch, sim.cameraRoll, sim.surfacePitch,
+                        sim.surfaceUp.x, sim.surfaceUp.y, sim.surfaceUp.z]
+            if vals.contains(where: { !$0.isFinite }) { ok = false; print("NaN in park run \(run)"); break }
+            if abs(sim.position.x) > park.halfWidth { ok = false; print("escaped park run \(run)"); break }
+            if sim.state == .riding && sim.position.y < park.groundHeight(x: sim.position.x, z: sim.position.z) - 0.01 {
+                ok = false; print("under the snow in park run \(run) at z \(sim.position.z)"); break
+            }
+            if sim.state == .finished { finished += 1; break }
+        }
+    }
+    check(ok && finished == 4, "park fuzz: 4 random runs finite, in bounds, above the snow, all finished (\(finished))")
+}
 
 print(failures == 0 ? "\nALL PASS" : "\n\(failures) FAILURE(S)")
 exit(failures == 0 ? 0 : 1)
